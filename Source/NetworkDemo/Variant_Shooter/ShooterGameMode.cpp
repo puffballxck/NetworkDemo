@@ -6,6 +6,8 @@
 #include "Combat/ShooterCombat.h"
 #include "EngineUtils.h"
 #include "GameFramework/PlayerController.h"
+#include "NetworkDemo.h"
+#include "Rooms/RoomSubsystem.h"
 #include "ShooterCharacter.h"
 #include "ShooterGameState.h"
 #include "ShooterPlayerState.h"
@@ -16,6 +18,7 @@ AShooterGameMode::AShooterGameMode()
 {
 	GameStateClass = AShooterGameState::StaticClass();
 	PlayerStateClass = AShooterPlayerState::StaticClass();
+	bUseSeamlessTravel = true;
 }
 
 void AShooterGameMode::InitGameState()
@@ -31,34 +34,42 @@ void AShooterGameMode::InitGameState()
 
 bool AShooterGameMode::ReadyToStartMatch_Implementation()
 {
-	// NumPlayers 是已加载当前世界的真人玩家数，包含仍在等待出生的玩家。
-	return GetMatchState() == MatchState::WaitingToStart && NumPlayers >= MinPlayers;
+	// 房主已在 Lobby 授权本轮。等待仍在房间的成员完成加载再启动战斗。
+	const FRoomState& Room = GetRooms().GetRoom();
+	return Room.bRoundActive && Room.Members.Num() >= FRoomState::MinPlayers && NumPlayers >= Room.Members.Num();
 }
 
 void AShooterGameMode::StartMatch()
 {
-	// 手动调用 StartMatch 也要满足开局人数。
-	if (GetMatchState() == MatchState::WaitingToStart && NumPlayers >= MinPlayers)
+	if (GetMatchState() == MatchState::WaitingToStart && ReadyToStartMatch_Implementation())
 	{
 		Super::StartMatch();
 	}
 }
 
-APlayerController* AShooterGameMode::Login(UPlayer* NewPlayer, ENetRole InRemoteRole, const FString& Portal,
-	const FString& Options, const FUniqueNetIdRepl& UniqueId, FString& ErrorMessage)
+void AShooterGameMode::PreLogin(const FString& Options, const FString& Address, const FUniqueNetIdRepl& UniqueId, FString& ErrorMessage)
 {
-	// Login 时再次检查，防止多个连接通过 PreLogin 后把人数推过上限。
-	if (GetNumPlayers() >= MaxPlayers)
+	Super::PreLogin(Options, Address, UniqueId, ErrorMessage);
+	if (ErrorMessage.IsEmpty())
 	{
-		ErrorMessage = TEXT("The match is full.");
-		return nullptr;
+		ErrorMessage = TEXT("对局正在进行或结算，请返回主菜单稍后再加入。");
 	}
+}
 
-	return Super::Login(NewPlayer, InRemoteRole, Portal, Options, UniqueId, ErrorMessage);
+APlayerController* AShooterGameMode::Login(UPlayer*, ENetRole, const FString&,
+	const FString&, const FUniqueNetIdRepl&, FString& ErrorMessage)
+{
+	// 已在房间的玩家走 Seamless Travel，只有新连接会走 Login。
+	ErrorMessage = TEXT("对局正在进行或结算，请返回主菜单稍后再加入。");
+	return nullptr;
 }
 
 void AShooterGameMode::Logout(AController* Exiting)
 {
+	if (const APlayerState* State = Exiting->GetPlayerState<APlayerState>())
+	{
+		GetRooms().RemoveMember(State->GetPlayerId());
+	}
 	const TWeakObjectPtr<AController> WeakPlayer(Exiting);
 	if (FTimerHandle* Timer = RestartTimers.Find(WeakPlayer))
 	{
@@ -67,6 +78,38 @@ void AShooterGameMode::Logout(AController* Exiting)
 	}
 
 	Super::Logout(Exiting);
+	GetWorldTimerManager().SetTimerForNextTick(this, &AShooterGameMode::CheckRoomPopulation);
+}
+
+void AShooterGameMode::PostSeamlessTravel()
+{
+	Super::PostSeamlessTravel();
+	GetWorldTimerManager().SetTimerForNextTick(this, &AShooterGameMode::CheckRoomPopulation);
+}
+
+URoomSubsystem& AShooterGameMode::GetRooms() const
+{
+	return *GetGameInstance()->GetSubsystem<URoomSubsystem>();
+}
+
+void AShooterGameMode::CheckRoomPopulation()
+{
+	const FRoomState& Room = GetRooms().GetRoom();
+	if (!Room.bRoundActive || Room.Members.Num() >= FRoomState::MinPlayers || bReturningToRoom)
+	{
+		return;
+	}
+
+	// 掉线后不足两人无法继续 PvP。已公布的结果仍保留原有展示时间。
+	if (IsMatchInProgress())
+	{
+		EndMatch();
+		RequestReturnToRoom();
+	}
+	else if (GetMatchState() == MatchState::WaitingToStart || Room.Members.IsEmpty())
+	{
+		RequestReturnToRoom();
+	}
 }
 
 void AShooterGameMode::HandleDamageResolved(const FShooterDamageResult& Result)
@@ -294,12 +337,32 @@ void AShooterGameMode::HandleMatchHasEnded()
 
 	ClearMonsters();
 	Super::HandleMatchHasEnded();
+
+	if (ReturnToRoomDelay > 0.0f)
+	{
+		GetWorldTimerManager().SetTimer(ReturnToRoomTimer, this, &AShooterGameMode::RequestReturnToRoom, ReturnToRoomDelay, false);
+	}
+	else
+	{
+		ReturnToRoomTimer = GetWorldTimerManager().SetTimerForNextTick(this, &AShooterGameMode::RequestReturnToRoom);
+	}
 }
 
 void AShooterGameMode::RequestReturnToRoom()
 {
-	if (HasAuthority() && GetMatchState() == MatchState::WaitingPostMatch)
+	if (!HasAuthority() || bReturningToRoom || !GetRooms().GetRoom().bRoundActive ||
+		(GetMatchState() != MatchState::WaitingPostMatch && GetMatchState() != MatchState::WaitingToStart))
 	{
-		BP_OnReturnToRoomRequested();
+		return;
+	}
+
+	if (GetWorld()->ServerTravel(RoomMaps::Lobby, true))
+	{
+		bReturningToRoom = true;
+		GetWorldTimerManager().ClearTimer(ReturnToRoomTimer);
+	}
+	else
+	{
+		UE_LOG(LogNetworkDemo, Error, TEXT("Could not return to the lobby map %s."), RoomMaps::Lobby);
 	}
 }

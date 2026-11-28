@@ -7,6 +7,7 @@
 
 struct FShooterDamageResult;
 class AShooterMonster;
+class URoomSubsystem;
 
 /** 服务器端对局规则和玩家复活。 */
 UCLASS(abstract)
@@ -19,9 +20,11 @@ public:
 
 	virtual void StartMatch() override;
 	virtual void RestartPlayer(AController* NewPlayer) override;
+	virtual void PreLogin(const FString& Options, const FString& Address, const FUniqueNetIdRepl& UniqueId, FString& ErrorMessage) override;
 	virtual APlayerController* Login(UPlayer* NewPlayer, ENetRole InRemoteRole, const FString& Portal,
 		const FString& Options, const FUniqueNetIdRepl& UniqueId, FString& ErrorMessage) override;
 	virtual void Logout(AController* Exiting) override;
+	virtual void PostSeamlessTravel() override;
 
 	/** 服务端监听玩家与 Monster 的伤害结果，处理真人计分和吸血。 */
 	UFUNCTION()
@@ -39,7 +42,7 @@ public:
 	/** 排队复活或重试出生，每个控制器最多一个计时器。 */
 	void QueuePlayerRestart(AController* Player, float Delay);
 
-	/** 后续房间流程可在结算完毕后主动调用。 */
+	/** 服务端结束本轮后带所有仍在线的玩家返回房间。 */
 	UFUNCTION(BlueprintCallable, BlueprintAuthorityOnly, Category="Match")
 	void RequestReturnToRoom();
 
@@ -56,20 +59,19 @@ protected:
 	UPROPERTY(EditDefaultsOnly, Category="Match|Monsters", meta=(ClampMin="0.0", ClampMax="1.0"))
 	float LifeStealRate = 0.2f;
 
+	UPROPERTY(EditDefaultsOnly, Category="Match", meta=(ClampMin="0.0"))
+	float ReturnToRoomDelay = 5.0f;
+
 	virtual void InitGameState() override;
 	virtual bool ReadyToStartMatch_Implementation() override;
 	virtual void FailedToRestartPlayer(AController* NewPlayer) override;
 	virtual void HandleMatchHasStarted() override;
 	virtual void HandleMatchHasEnded() override;
 
-	/** 结算后的服务端扩展点，由房间流程接管。 */
-	UFUNCTION(BlueprintImplementableEvent, Category="Match", meta=(DisplayName="On Return To Room Requested"))
-	void BP_OnReturnToRoomRequested();
-
 private:
-	static constexpr int32 MinPlayers = 2;
-	static constexpr int32 MaxPlayers = 10;
 	TMap<TWeakObjectPtr<AController>, FTimerHandle> RestartTimers;
+	FTimerHandle ReturnToRoomTimer;
+	bool bReturningToRoom = false;
 	/** 服务端名额的唯一来源，弱引用不会延长 Monster 的生命周期。 */
 	TSet<TWeakObjectPtr<AShooterMonster>> LivingMonsters;
 	bool bClearingMonsters = false;
@@ -77,4 +79,6 @@ private:
 	void RestartAfterDelay(TWeakObjectPtr<AController> WeakPlayer);
 	void PublishMonsterPopulation();
 	void ApplyMonsterLifeSteal(const FShooterDamageResult& Result) const;
+	URoomSubsystem& GetRooms() const;
+	void CheckRoomPopulation();
 };

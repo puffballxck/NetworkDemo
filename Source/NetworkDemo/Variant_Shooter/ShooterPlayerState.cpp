@@ -1,6 +1,7 @@
 #include "ShooterPlayerState.h"
 #include "Engine/World.h"
 #include "Net/UnrealNetwork.h"
+#include "Rooms/RoomGameModes.h"
 #include "ShooterGameState.h"
 
 bool AShooterPlayerState::IsMatchParticipant() const
@@ -42,6 +43,10 @@ void AShooterPlayerState::OnRep_PlayerId()
 	Super::OnRep_PlayerId();
 	// 本地身份晚于结算数据到达时，重新尝试显示胜负。
 	OnRep_MatchStats();
+	if (ALobbyGameState* LobbyState = GetWorld()->GetGameState<ALobbyGameState>())
+	{
+		LobbyState->OnRoomChanged.Broadcast();
+	}
 }
 
 void AShooterPlayerState::OnRep_MatchStats()

@@ -25,6 +25,8 @@ void AShooterPlayerController::SetupInputComponent()
 		return;
 	}
 
+	bShowMouseCursor = false;
+	SetInputMode(FInputModeGameOnly());
 	const bool bUseTouchControls = ShouldUseTouchControls();
 	if (UEnhancedInputLocalPlayerSubsystem* Subsystem = LocalPlayer->GetSubsystem<UEnhancedInputLocalPlayerSubsystem>())
 	{
@@ -90,6 +92,11 @@ void AShooterPlayerController::EndPlay(const EEndPlayReason::Type EndPlayReason)
 	}
 	UnbindMatchGameState();
 
+	if (IsValid(MobileControlsWidget))
+	{
+		MobileControlsWidget->RemoveFromParent();
+		MobileControlsWidget = nullptr;
+	}
 	if (IsValid(BulletCounterUI))
 	{
 		BulletCounterUI->RemoveFromParent();
