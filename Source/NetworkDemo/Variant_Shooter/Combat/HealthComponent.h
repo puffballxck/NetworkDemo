@@ -27,6 +27,8 @@ class NETWORKDEMO_API UHealthComponent : public UActorComponent
 
 public:
 	UHealthComponent();
+	/** 开启同一个 Pawn 的下一次生命，并清除上一轮伤害归因。 */
+	void ResetForRespawn();
 
 	/** 该角色生成时的满血值，可在角色蓝图的组件面板设置。 */
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category="Health", meta=(ClampMin="1.0"))

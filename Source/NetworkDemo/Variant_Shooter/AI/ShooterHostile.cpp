@@ -2,6 +2,7 @@
 
 #include "AI/ShooterHostileController.h"
 #include "AI/ShooterSummonComponent.h"
+#include "Animation/AnimInstance.h"
 #include "Combat/HealthComponent.h"
 #include "Components/CapsuleComponent.h"
 #include "Components/SkeletalMeshComponent.h"
@@ -9,7 +10,10 @@
 #include "Engine/World.h"
 #include "GameFramework/CharacterMovementComponent.h"
 #include "Kismet/GameplayStatics.h"
+#include "Misc/CommandLine.h"
+#include "Net/UnrealNetwork.h"
 #include "NavigationSystem.h"
+#include "ProfilingDebugging/CpuProfilerTrace.h"
 #include "ShooterCharacter.h"
 #include "ShooterGameMode.h"
 #include "TimerManager.h"
@@ -97,14 +101,15 @@ void AShooterHostile::TryAttack(AShooterCharacter& Target)
 	SetActorRotation(FRotator(0.0, ToTarget.Rotation().Yaw, 0.0));
 	if (UGameplayStatics::ApplyDamage(&Target, AttackDamage, GetController(), this, nullptr) > 0.0f)
 	{
-		MulticastPlayAttack();
+		MulticastPlayAttack(GetAttackPresentationLife());
 	}
 }
 
-void AShooterHostile::MulticastPlayAttack_Implementation()
+void AShooterHostile::MulticastPlayAttack_Implementation(uint32 AttackLife)
 {
 	// 攻击表现是瞬时事件，无需占用可靠队列，命中结果通过生命组件独立复制。
-	if (!IsNetMode(NM_DedicatedServer) && IsAlive())
+	// Actor 可以跨多次生命复用，丢弃迟到的上一代攻击表现。
+	if (!IsNetMode(NM_DedicatedServer) && IsAlive() && AttackLife == GetAttackPresentationLife())
 	{
 		if (AttackMontage)
 		{
@@ -141,11 +146,22 @@ void AShooterHostile::HandleDeath()
 	if (HasAuthority())
 	{
 		StopMatchAI();
-		// AIController 无需和尸体一起保留，也避免每次重生遗留一个 Controller。
-		DetachFromControllerPendingDestroy();
+		if (!RetainControllerOnDeath())
+		{
+			DetachFromControllerPendingDestroy();
+		}
 		ForceNetUpdate();
 	}
 
+	ApplyDeathPresentation();
+	if (HasAuthority())
+	{
+		HandleServerDeath();
+	}
+}
+
+void AShooterHostile::ApplyDeathPresentation()
+{
 	GetCharacterMovement()->StopMovementImmediately();
 	GetCharacterMovement()->DisableMovement();
 	GetCapsuleComponent()->SetCollisionEnabled(ECollisionEnabled::NoCollision);
@@ -162,16 +178,25 @@ void AShooterHostile::HandleDeath()
 		}
 		BP_OnHostileDeath();
 	}
+}
 
-	if (HasAuthority())
+void AShooterHostile::ResetForNextLife()
+{
+	// 对象池复用不会重跑构造或 BeginPlay，显式清除旧的攻击冷却与动画。
+	NextAttackTime = 0.0;
+	if (AttackPoseTimer.IsValid())
 	{
-		HandleServerDeath();
+		ResetAttackPose();
+	}
+	if (UAnimInstance* AnimInstance = GetMesh()->GetAnimInstance())
+	{
+		AnimInstance->Montage_Stop(0.0f);
 	}
 }
 
 void AShooterHostile::HandleServerDeath()
 {
-	// 给客户端留出接收死亡血量和播放表现的时间。Monster 只在这里销毁。
+	// 给客户端留出接收死亡状态和播放表现的时间。
 	SetLifeSpan(1.0f);
 }
 
@@ -273,24 +298,79 @@ AShooterMonster::AShooterMonster()
 	AttackDamage = 20.0f;
 }
 
+bool AShooterMonster::UsesOptimizedRuntime()
+{
+#if !UE_BUILD_SHIPPING
+	static const bool bEnabled = !FParse::Param(FCommandLine::Get(), TEXT("MonsterPerfBaseline"));
+	return bEnabled;
+#else
+	return true;
+#endif
+}
+
+bool AShooterMonster::IsAlive() const
+{
+	// Enemy 清场可以把尚有血量的 Monster 直接入池，生命阶段也参与存活判断。
+	return MonsterLife.Phase == EShooterMonsterLifePhase::Active && Super::IsAlive();
+}
+
+void AShooterMonster::PostInitializeComponents()
+{
+	Super::PostInitializeComponents();
+	ActiveCapsuleCollision = GetCapsuleComponent()->GetCollisionEnabled();
+	bActiveActorTick = IsActorTickEnabled();
+	bActiveMovementTick = GetCharacterMovement()->IsComponentTickEnabled();
+	bActiveDamageable = CanBeDamaged();
+	bMeshHiddenByDefault = GetMesh()->bHiddenInGame;
+	bMonsterMeshHiddenByDefault = MonsterMesh->bHiddenInGame;
+}
+
 void AShooterMonster::BeginPlay()
 {
+	if (GetNetMode() == NM_Client)
+	{
+		// 客户端的怪物代理只复现服务器移动，彼此阻挡会引入额外的扫掠和穿透修正。
+		// 单独标记怪物胶囊，保留客户端对地图和玩家的碰撞。服务器继续沿用 Pawn 碰撞。
+		constexpr ECollisionChannel MonsterClientProxyChannel = ECC_GameTraceChannel2;
+		UCapsuleComponent* Capsule = GetCapsuleComponent();
+		Capsule->SetCollisionResponseToChannel(MonsterClientProxyChannel, ECR_Ignore);
+		Capsule->SetCollisionObjectType(MonsterClientProxyChannel);
+	}
+
 	Super::BeginPlay();
 	if (HasAuthority())
 	{
+		if (UsesOptimizedRuntime())
+		{
+			// 本地图的交战范围内保留原生移动复制，减少远处 Monster 的更新。
+			SetNetUpdateFrequency(15.0f);
+			SetNetCullDistanceSquared(FMath::Square(12000.0f));
+		}
 		AShooterGameMode* GameMode = GetWorld()->GetAuthGameMode<AShooterGameMode>();
-		// 预放置和运行时生成共用此入口，满员时该实例无需启动 AI。
-		if (!GameMode || !GameMode->RegisterMonster(*this))
+		if (!GameMode || !RegisterActiveLife(*GameMode))
 		{
 			Destroy();
-			return;
 		}
-
-		// 每次有效扣血都会提交给 GameMode，吸血包含非致命命中。
-		HealthComponent->OnDamageResolved.AddUniqueDynamic(GameMode, &AShooterGameMode::HandleDamageResolved);
-		// SpawnActor 中先占名额，再启动已经完成 Possess 的 AI。
-		StartMatchAI();
 	}
+}
+
+void AShooterMonster::GetLifetimeReplicatedProps(TArray<FLifetimeProperty>& OutLifetimeProps) const
+{
+	Super::GetLifetimeReplicatedProps(OutLifetimeProps);
+	DOREPLIFETIME(AShooterMonster, MonsterLife);
+}
+
+bool AShooterMonster::RegisterActiveLife(AShooterGameMode& GameMode)
+{
+	// 首次生成和池内复用都先占用名额，再开放伤害回调与 AI。
+	if (!GameMode.RegisterMonster(*this))
+	{
+		return false;
+	}
+	// 每次有效扣血都会提交给 GameMode，吸血包含非致命命中。
+	HealthComponent->OnDamageResolved.AddUniqueDynamic(&GameMode, &AShooterGameMode::HandleDamageResolved);
+	StartMatchAI();
+	return true;
 }
 
 void AShooterMonster::EndPlay(const EEndPlayReason::Type EndPlayReason)
@@ -306,12 +386,123 @@ void AShooterMonster::EndPlay(const EEndPlayReason::Type EndPlayReason)
 
 void AShooterMonster::HandleServerDeath()
 {
+	MonsterLife.Phase = EShooterMonsterLifePhase::Dying;
 	// 死亡表现可以继续播放，存活名额在血量归零时立即收回。
 	if (AShooterGameMode* GameMode = GetWorld()->GetAuthGameMode<AShooterGameMode>())
 	{
 		GameMode->UnregisterMonster(*this);
 	}
 	Super::HandleServerDeath();
+}
+
+void AShooterMonster::HandleDeath()
+{
+	// 客户端用同一个阶段快照处理死亡和复用，避免组件血量先后顺序触发上一代的死亡表现。
+	if (HasAuthority())
+	{
+		Super::HandleDeath();
+	}
+}
+
+void AShooterMonster::LifeSpanExpired()
+{
+	// 复用原有的死亡表现计时。池已满或对局结束时由引擎销毁尸体。
+	AShooterGameMode* GameMode = GetWorld()->GetAuthGameMode<AShooterGameMode>();
+	if (!GameMode || !GameMode->TryRecycleMonster(*this))
+	{
+		Super::LifeSpanExpired();
+	}
+}
+
+void AShooterMonster::DeactivateToPool()
+{
+	// 清场也可能回收正在播死亡表现的实例，移除旧计时以免它在下一次激活后触发。
+	SetLifeSpan(0.0f);
+	MonsterLife.Phase = EShooterMonsterLifePhase::Pooled;
+	if (AShooterHostileController* AI = Cast<AShooterHostileController>(GetController()))
+	{
+		AI->SetPoolInactive(true);
+	}
+	EnterPoolPresentation();
+	// 让已有代理先收到失活状态，再由引擎在这些更新确认后完成休眠。
+	ForceNetUpdate();
+	SetNetDormancy(DORM_DormantAll);
+}
+
+bool AShooterMonster::ReactivateFromPool(const FVector& Location, const FRotator& Rotation, AShooterGameMode& GameMode)
+{
+	TRACE_CPUPROFILER_EVENT_SCOPE(ShooterMonsterReactivate);
+	// 先结束网络休眠再写入位置和生命状态，并趁胶囊禁用时移动到已校验的落点。
+	SetNetDormancy(DORM_Awake);
+	SetActorLocationAndRotation(Location, Rotation, false, nullptr, ETeleportType::TeleportPhysics);
+	++MonsterLife.Generation;
+	MonsterLife.Phase = EShooterMonsterLifePhase::Active;
+	HealthComponent->ResetForRespawn();
+	RestoreActivePresentation();
+	if (AShooterHostileController* AI = Cast<AShooterHostileController>(GetController()))
+	{
+		AI->SetPoolInactive(false);
+	}
+	if (!RegisterActiveLife(GameMode))
+	{
+		return false;
+	}
+	ForceNetUpdate();
+	if (!IsNetMode(NM_DedicatedServer))
+	{
+		BP_OnMonsterReactivated();
+	}
+	return true;
+}
+
+void AShooterMonster::EnterPoolPresentation()
+{
+	ResetForNextLife();
+	SetCanBeDamaged(false);
+	SetActorTickEnabled(false);
+	GetCapsuleComponent()->SetCollisionEnabled(ECollisionEnabled::NoCollision);
+	UCharacterMovementComponent* Movement = GetCharacterMovement();
+	Movement->StopMovementImmediately();
+	Movement->DisableMovement();
+	Movement->SetComponentTickEnabled(false);
+	// 隐藏网格而非 Actor，保持失活包仍能通过原来的距离相关性检查。
+	GetMesh()->SetHiddenInGame(true);
+	MonsterMesh->SetHiddenInGame(true);
+}
+
+void AShooterMonster::RestoreActivePresentation()
+{
+	ResetForNextLife();
+	SetCanBeDamaged(bActiveDamageable);
+	SetActorTickEnabled(bActiveActorTick);
+	GetCapsuleComponent()->SetCollisionEnabled(ActiveCapsuleCollision);
+	UCharacterMovementComponent* Movement = GetCharacterMovement();
+	Movement->SetDefaultMovementMode();
+	Movement->SetComponentTickEnabled(bActiveMovementTick);
+	GetMesh()->SetHiddenInGame(bMeshHiddenByDefault);
+	MonsterMesh->SetHiddenInGame(bMonsterMeshHiddenByDefault);
+}
+
+void AShooterMonster::OnRep_MonsterLife(FShooterMonsterLife PreviousLife)
+{
+	if (MonsterLife.Phase == EShooterMonsterLifePhase::Pooled)
+	{
+		TRACE_CPUPROFILER_EVENT_SCOPE(ShooterMonsterProxyPooled);
+		EnterPoolPresentation();
+		return;
+	}
+	// 复制可以跳过中间的入池状态，代次变化时也要清掉上一次的死亡表现。
+	if (MonsterLife.Generation != PreviousLife.Generation)
+	{
+		TRACE_CPUPROFILER_EVENT_SCOPE(ShooterMonsterProxyReactivated);
+		RestoreActivePresentation();
+		BP_OnMonsterReactivated();
+	}
+	if (MonsterLife.Phase == EShooterMonsterLifePhase::Dying)
+	{
+		TRACE_CPUPROFILER_EVENT_SCOPE(ShooterMonsterProxyDying);
+		ApplyDeathPresentation();
+	}
 }
 
 USceneComponent* AShooterMonster::GetPresentationMesh() const

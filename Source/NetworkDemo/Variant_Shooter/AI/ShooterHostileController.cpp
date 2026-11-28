@@ -6,8 +6,10 @@
 #include "Engine/World.h"
 #include "GameFramework/CharacterMovementComponent.h"
 #include "GameFramework/PlayerController.h"
+#include "Misc/CommandLine.h"
 #include "Navigation/PathFollowingComponent.h"
 #include "NavigationSystem.h"
+#include "ProfilingDebugging/CpuProfilerTrace.h"
 #include "ShooterCharacter.h"
 #include "ShooterPlayerState.h"
 
@@ -40,8 +42,37 @@ void AShooterHostileController::StartCombat()
 	if (HasAuthority() && Hostile && Hostile->IsAlive() && ShooterCombat::IsCombatActive(GetWorld()) &&
 		!StateTreeAI->IsRunning())
 	{
+		bStaggerMonsterUpdates = Hostile->IsA<AShooterMonster>() && AShooterMonster::UsesOptimizedRuntime();
+		bUseMonsterBlockBackoff = bStaggerMonsterUpdates;
+#if !UE_BUILD_SHIPPING
+		// 对照时只恢复原生受阻策略，继续使用 Phase 7 的 StateTree 与复制参数。
+		static const bool bUseBlockBaseline = FParse::Param(FCommandLine::Get(), TEXT("MonsterBlockBaseline"));
+		bUseMonsterBlockBackoff &= !bUseBlockBaseline;
+#endif
+		if (bUseMonsterBlockBackoff)
+		{
+			// 保留原生的 10 cm 判定距离，用更短的位置采样窗口识别长时间互堵。
+			GetPathFollowingComponent()->SetBlockDetection(10.0f, 0.2f, 4);
+		}
+		if (bStaggerMonsterUpdates)
+		{
+			// 同一波生成的 Monster 分开申请首条路径，避免集中调用同步寻路。
+			NextMoveRequestTime = GetWorld()->GetTimeSeconds() + FMath::FRandRange(0.03f, 0.20f);
+		}
 		StateTreeAI->StartLogic();
 	}
+}
+
+void AShooterHostileController::OnMoveCompleted(FAIRequestID RequestID, const FPathFollowingResult& Result)
+{
+	if (bUseMonsterBlockBackoff && Result.Code == EPathFollowingResult::Blocked)
+	{
+		TRACE_CPUPROFILER_EVENT_SCOPE(ShooterMonsterBlockedRetry);
+		// 原生 PathFollowing 已停止移动。保留现有限频，并把下一次请求错开。
+		NextMoveRequestTime = FMath::Max(NextMoveRequestTime,
+			GetWorld()->GetTimeSeconds() + FMath::FRandRange(0.25f, 0.5f));
+	}
+	Super::OnMoveCompleted(RequestID, Result);
 }
 
 void AShooterHostileController::StopCombat()
@@ -52,10 +83,31 @@ void AShooterHostileController::StopCombat()
 	}
 
 	ClearTarget();
+	if (GetMoveStatus() != EPathFollowingStatus::Idle)
+	{
+		StopMovement();
+	}
+	// Controller 可能被下一次生命复用，上一轮的追击限频和目标搜索冷却在停机时清零。
+	NextMoveRequestTime = 0.0;
+	NextTargetSearchTime = 0.0;
 	if (AShooterHostile* Hostile = Cast<AShooterHostile>(GetPawn()))
 	{
 		Hostile->GetCharacterMovement()->StopMovementImmediately();
 	}
+}
+
+void AShooterHostileController::SetPoolInactive(bool bInactive)
+{
+	UPathFollowingComponent* PathFollowing = GetPathFollowingComponent();
+	if (bInactive)
+	{
+		StopCombat();
+		// 寻路组件有独立的 Tick，分别保存并恢复两个 Tick 的启用状态。
+		bActiveControllerTick = IsActorTickEnabled();
+		bActivePathTick = PathFollowing->IsComponentTickEnabled();
+	}
+	SetActorTickEnabled(!bInactive && bActiveControllerTick);
+	PathFollowing->SetComponentTickEnabled(!bInactive && bActivePathTick);
 }
 
 bool AShooterHostileController::IsLivingPlayerTarget(const AShooterCharacter* Target) const
@@ -79,6 +131,15 @@ bool AShooterHostileController::AcquireTarget()
 	}
 
 	// Monster 只在丢失目标时重新查找，维持追击目标的稳定性。
+	if (bStaggerMonsterUpdates)
+	{
+		const double Now = GetWorld()->GetTimeSeconds();
+		if (Now < NextTargetSearchTime)
+		{
+			return false;
+		}
+		NextTargetSearchTime = Now + FMath::FRandRange(0.16f, 0.28f);
+	}
 	AShooterCharacter* Nearest = FindNearestLivingPlayer();
 	if (Nearest)
 	{

@@ -4,6 +4,7 @@
 #include "Components/CapsuleComponent.h"
 #include "Engine/World.h"
 #include "NavigationSystem.h"
+#include "ProfilingDebugging/CpuProfilerTrace.h"
 #include "ShooterGameMode.h"
 
 UShooterSummonComponent::UShooterSummonComponent()
@@ -17,15 +18,29 @@ void UShooterSummonComponent::TrySummon()
 	const AShooterEnemy* Enemy = Cast<AShooterEnemy>(GetOwner());
 	AShooterGameMode* GameMode = World ? World->GetAuthGameMode<AShooterGameMode>() : nullptr;
 	if (!Enemy || !Enemy->HasAuthority() || !Enemy->IsAlive() || !GameMode || !GameMode->IsMatchInProgress() ||
-		!MonsterClass || SummonCount <= 0 || World->GetTimeSeconds() < NextSummonTime)
+		GameMode->IsMonsterStressRun() || !MonsterClass || SummonCount <= 0 || World->GetTimeSeconds() < NextSummonTime)
 	{
 		return;
 	}
 
 	// 即使满员或找不到落点，也等到下一波，避免持续查询 NavMesh。
 	NextSummonTime = World->GetTimeSeconds() + Cooldown;
-	// 这里仅读取余量，真正占用名额发生在新 Monster 的 BeginPlay。
-	const int32 WaveSize = FMath::Min(SummonCount, GameMode->GetAvailableMonsterSlots());
+	SpawnMonsters(SummonCount, SummonRadius);
+}
+
+void UShooterSummonComponent::SpawnMonsters(int32 Count, float Radius)
+{
+	TRACE_CPUPROFILER_EVENT_SCOPE(ShooterMonsterSummonWave);
+	UWorld* World = GetWorld();
+	const AShooterEnemy* Enemy = CastChecked<AShooterEnemy>(GetOwner());
+	AShooterGameMode* GameMode = World->GetAuthGameMode<AShooterGameMode>();
+	if (!MonsterClass || !GameMode || !GameMode->IsMatchInProgress())
+	{
+		return;
+	}
+
+	// 这里仅读取余量，生成和复用都在激活成功时占用名额。
+	const int32 WaveSize = FMath::Min(Count, GameMode->GetAvailableMonsterSlots());
 	if (WaveSize == 0)
 	{
 		return;
@@ -47,10 +62,7 @@ void UShooterSummonComponent::TrySummon()
 	const FCollisionQueryParams QueryParams(SCENE_QUERY_STAT(ShooterSummon), false);
 	// 导航点在地面，生成坐标在胶囊中心，额外留出少量地面间隙。
 	const FVector CapsuleOffset(0.0, 0.0, HalfHeight + 2.0);
-	FActorSpawnParameters Params;
-	Params.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::DontSpawnIfColliding;
-
-	// SpawnActor 会在返回前触发角色初始化，所以下一个位置仍要检查最新名额和对局状态。
+	// 每次尝试后重新读名额，确保一批也遵守对局状态和人数上限。
 	for (int32 Slot = 0; Slot < WaveSize && GameMode->GetAvailableMonsterSlots() > 0 &&
 		Enemy->IsAlive() && GameMode->IsMatchInProgress(); ++Slot)
 	{
@@ -59,20 +71,21 @@ void UShooterSummonComponent::TrySummon()
 		{
 			FNavLocation Candidate;
 			// 投影可能偏离召唤者的真实位置，再用真实位置校验水平半径。
-			if (!Nav->GetRandomReachablePointInRadius(NavOrigin.Location, SummonRadius, Candidate, NavData) ||
-				FVector::DistSquared2D(Origin, Candidate.Location) > FMath::Square(SummonRadius))
+			if (!Nav->GetRandomReachablePointInRadius(NavOrigin.Location, Radius, Candidate, NavData) ||
+				FVector::DistSquared2D(Origin, Candidate.Location) > FMath::Square(Radius))
 			{
 				continue;
 			}
 
 			const FVector SpawnLocation = Candidate.Location + CapsuleOffset;
+			// 冷生成和复用共用这次碰撞检查，复用的胶囊会在移到这里后恢复碰撞。
 			if (World->OverlapBlockingTestByProfile(SpawnLocation, FQuat::Identity, Capsule.GetCollisionProfileName(), Shape, QueryParams))
 			{
 				continue;
 			}
 
 			const FRotator Rotation(0.0, FMath::FRandRange(-180.0f, 180.0f), 0.0);
-			if (World->SpawnActor<AShooterMonster>(MonsterClass, SpawnLocation, Rotation, Params))
+			if (GameMode->SpawnMonster(MonsterClass, SpawnLocation, Rotation))
 			{
 				break;
 			}

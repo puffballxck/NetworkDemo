@@ -20,6 +20,19 @@ void UHealthComponent::InitializeComponent()
 	}
 }
 
+void UHealthComponent::ResetForRespawn()
+{
+	// 伤害委托是同步的，等这一轮伤害结算结束才能开始新的生命。
+	if (GetOwner()->HasAuthority() && !bProcessingHealthChange)
+	{
+		const FShooterHealthState PreviousState = HealthState;
+		HealthState.Current = HealthState.Maximum;
+		LastDamageResult = {};
+		// 走既有血量变化通知，重置血量不会触发伤害结算或吸血。
+		OnRep_HealthState(PreviousState);
+	}
+}
+
 void UHealthComponent::GetLifetimeReplicatedProps(TArray<FLifetimeProperty>& OutLifetimeProps) const
 {
 	Super::GetLifetimeReplicatedProps(OutLifetimeProps);

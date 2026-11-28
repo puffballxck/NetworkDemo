@@ -17,6 +17,9 @@ public:
 	void TrySummon();
 
 private:
+	friend class AShooterGameMode;
+	void SpawnMonsters(int32 Count, float Radius);
+
 	/** 使用所选蓝图自己的胶囊尺寸和碰撞配置检查出生点。 */
 	UPROPERTY(EditDefaultsOnly, Category="Summon")
 	TSubclassOf<AShooterMonster> MonsterClass;

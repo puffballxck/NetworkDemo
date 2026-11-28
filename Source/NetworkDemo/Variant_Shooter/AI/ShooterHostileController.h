@@ -17,6 +17,8 @@ public:
 
 	void StartCombat();
 	void StopCombat();
+	/** 保留控制器与 Pawn 的 Possess 关系，在池中暂停控制器和寻路 Tick。 */
+	void SetPoolInactive(bool bInactive);
 	bool AcquireTarget();
 	AShooterCharacter* GetLivingTarget();
 	void UpdateChase(AShooterCharacter& Target);
@@ -25,6 +27,7 @@ public:
 protected:
 	virtual void OnPossess(APawn* InPawn) override;
 	virtual void OnUnPossess() override;
+	virtual void OnMoveCompleted(FAIRequestID RequestID, const FPathFollowingResult& Result) override;
 
 private:
 	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category="AI", meta=(AllowPrivateAccess="true"))
@@ -32,6 +35,11 @@ private:
 
 	TWeakObjectPtr<AShooterCharacter> CurrentTarget;
 	double NextMoveRequestTime = 0.0;
+	double NextTargetSearchTime = 0.0;
+	bool bStaggerMonsterUpdates = false;
+	bool bUseMonsterBlockBackoff = false;
+	bool bActiveControllerTick = false;
+	bool bActivePathTick = false;
 
 	bool IsLivingPlayerTarget(const AShooterCharacter* Target) const;
 	AShooterCharacter* FindNearestLivingPlayer() const;

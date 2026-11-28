@@ -1,6 +1,7 @@
 #pragma once
 
 #include "StateTreeTaskBase.h"
+#include "StateTreeExecutionTypes.h"
 #include "ShooterHostileStateTreeTask.generated.h"
 
 class UShooterSummonComponent;
@@ -20,6 +21,7 @@ struct FShooterHostilePhaseData
 
 	UPROPERTY(EditAnywhere, Category="Parameter")
 	EShooterHostilePhase Phase = EShooterHostilePhase::Acquire;
+	UE::StateTree::FScheduledTickHandle TickRequest;
 };
 
 /** 每个状态执行一项职责，实际跳转由 StateTree 的完成转移定义。 */
@@ -29,6 +31,7 @@ struct FShooterHostilePhaseTask : public FStateTreeTaskCommonBase
 	GENERATED_BODY()
 
 	using FInstanceDataType = FShooterHostilePhaseData;
+	FShooterHostilePhaseTask();
 	virtual const UStruct* GetInstanceDataType() const override { return FInstanceDataType::StaticStruct(); }
 
 	virtual EStateTreeRunStatus EnterState(FStateTreeExecutionContext& Context,

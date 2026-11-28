@@ -30,14 +30,17 @@ public:
 	UFUNCTION()
 	void HandleDamageResolved(const FShooterDamageResult& Result);
 
-	/** 预放置与运行时生成的 Monster 都在 BeginPlay 申请同一份名额。 */
+	/** 使用已完成落点检查的位置。普通召唤和压测共用这一入口。 */
+	bool SpawnMonster(TSubclassOf<AShooterMonster> MonsterClass, const FVector& Location, const FRotator& Rotation);
+	/** 预放置、生成和复用的 Monster 申请同一份存活名额。 */
 	bool RegisterMonster(AShooterMonster& Monster);
 	/** 正常死亡和直接销毁都可调用，同一实例只释放一次。 */
 	void UnregisterMonster(AShooterMonster& Monster);
 	int32 GetAvailableMonsterSlots() const;
+	bool IsMonsterStressRun() const { return MonsterStressCount != INDEX_NONE; }
 
-	/** Enemy 死亡和对局结束共用，包含仍有死亡表现的 Monster。 */
-	void ClearMonsters();
+	/** Enemy 死亡可回收活体和尸体。对局结束时也清理池中的空闲实例。 */
+	void ClearMonsters(bool bKeepPool = true);
 
 	/** 排队复活或重试出生，每个控制器最多一个计时器。 */
 	void QueuePlayerRestart(AController* Player, float Delay);
@@ -55,6 +58,10 @@ protected:
 	UPROPERTY(EditDefaultsOnly, Category="Match|Monsters", meta=(ClampMin="0"))
 	int32 MonsterLimit = 100;
 
+	/** 空闲实例上限。设为零可关闭复用。 */
+	UPROPERTY(EditDefaultsOnly, Category="Match|Monsters", meta=(ClampMin="0", ClampMax="100"))
+	int32 MonsterPoolCapacity = 100;
+
 	/** 按实际扣血量计算的回血比例，0.2 表示 20%。 */
 	UPROPERTY(EditDefaultsOnly, Category="Match|Monsters", meta=(ClampMin="0.0", ClampMax="1.0"))
 	float LifeStealRate = 0.2f;
@@ -63,22 +70,38 @@ protected:
 	float ReturnToRoomDelay = 5.0f;
 
 	virtual void InitGameState() override;
+	virtual void InitGame(const FString& MapName, const FString& Options, FString& ErrorMessage) override;
 	virtual bool ReadyToStartMatch_Implementation() override;
 	virtual void FailedToRestartPlayer(AController* NewPlayer) override;
 	virtual void HandleMatchHasStarted() override;
 	virtual void HandleMatchHasEnded() override;
 
 private:
+	friend class AShooterMonster;
+
 	TMap<TWeakObjectPtr<AController>, FTimerHandle> RestartTimers;
 	FTimerHandle ReturnToRoomTimer;
 	bool bReturningToRoom = false;
 	/** 服务端名额的唯一来源，弱引用不会延长 Monster 的生命周期。 */
 	TSet<TWeakObjectPtr<AShooterMonster>> LivingMonsters;
+	/** 空闲列表仅供当前战斗世界取用，Actor 的生命周期仍由世界管理。 */
+	TArray<TWeakObjectPtr<AShooterMonster>> IdleMonsters;
 	bool bClearingMonsters = false;
+	int32 MonsterStressCount = INDEX_NONE;
+	int32 MonsterStressPlayers = 2;
+	int32 MonsterStressBatchesRemaining = 0;
+	int32 MonsterStressRecycleCycles = 0;
+	/** 生成、击杀和等待入池共用一个计时器，结束对局时一起取消。 */
+	FTimerHandle MonsterStressTimer;
 
 	void RestartAfterDelay(TWeakObjectPtr<AController> WeakPlayer);
 	void PublishMonsterPopulation();
+	bool TryRecycleMonster(AShooterMonster& Monster);
+	int32 GetMonsterPoolCapacity() const;
 	void ApplyMonsterLifeSteal(const FShooterDamageResult& Result) const;
 	URoomSubsystem& GetRooms() const;
 	void CheckRoomPopulation();
+	void BeginMonsterStressFill();
+	void SpawnMonsterStressBatch();
+	void KillMonsterStressWave();
 };

@@ -4,11 +4,23 @@
 #include "AI/ShooterHostileController.h"
 #include "AI/ShooterSummonComponent.h"
 #include "ShooterCharacter.h"
+#include "ProfilingDebugging/CpuProfilerTrace.h"
 #include "StateTreeExecutionContext.h"
+
+FShooterHostilePhaseTask::FShooterHostilePhaseTask()
+{
+	// 各实例自行申请更新间隔，原生调度器负责休眠与唤醒。
+	bConsideredForScheduling = false;
+}
 
 EStateTreeRunStatus FShooterHostilePhaseTask::EnterState(FStateTreeExecutionContext& Context,
 	const FStateTreeTransitionResult& Transition) const
 {
+	const AShooterHostileController* AI = Cast<AShooterHostileController>(Context.GetOwner());
+	FShooterHostilePhaseData& Data = Context.GetInstanceData(*this);
+	const bool bScheduled = AI && AI->GetPawn() && AI->GetPawn()->IsA<AShooterMonster>() && AShooterMonster::UsesOptimizedRuntime();
+	Data.TickRequest = Context.AddScheduledTickRequest(bScheduled ?
+		FStateTreeScheduledTick::MakeCustomTickRate(FMath::FRandRange(0.08f, 0.13f)) : FStateTreeScheduledTick::MakeEveryFrames());
 	return Update(Context);
 }
 
@@ -19,6 +31,7 @@ EStateTreeRunStatus FShooterHostilePhaseTask::Tick(FStateTreeExecutionContext& C
 
 EStateTreeRunStatus FShooterHostilePhaseTask::Update(FStateTreeExecutionContext& Context) const
 {
+	TRACE_CPUPROFILER_EVENT_SCOPE(ShooterHostileStateUpdate);
 	UObject* Owner = Context.GetOwner();
 	AShooterHostileController* AI = Cast<AShooterHostileController>(Owner);
 	AShooterHostile* Hostile = AI ? Cast<AShooterHostile>(AI->GetPawn()) : nullptr;
@@ -63,7 +76,10 @@ EStateTreeRunStatus FShooterHostilePhaseTask::Update(FStateTreeExecutionContext&
 void FShooterHostilePhaseTask::ExitState(FStateTreeExecutionContext& Context,
 	const FStateTreeTransitionResult& Transition) const
 {
-	if (Context.GetInstanceData(*this).Phase == EShooterHostilePhase::Chase)
+	FShooterHostilePhaseData& Data = Context.GetInstanceData(*this);
+	Context.RemoveScheduledTickRequest(Data.TickRequest);
+	Data.TickRequest = {};
+	if (Data.Phase == EShooterHostilePhase::Chase)
 	{
 		// 进攻击状态或丢失目标时终止旧路径；玩家移动后再由 Chase 重新请求。
 		UObject* Owner = Context.GetOwner();

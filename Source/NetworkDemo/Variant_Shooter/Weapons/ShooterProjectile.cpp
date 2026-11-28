@@ -15,7 +15,8 @@
 
 AShooterProjectile::AShooterProjectile()
 {
-	PrimaryActorTick.bCanEverTick = true;
+	// 飞行只由 ProjectileMovement 推进，原生 Projectile 没有 Actor Tick 工作。
+	PrimaryActorTick.bStartWithTickEnabled = false;
 
 	// 允许服务器生成的 Projectile Actor 复制到客户端
 	bReplicates = true;
@@ -93,6 +94,7 @@ void AShooterProjectile::NotifyHit(class UPrimitiveComponent* MyComp, AActor* Ot
 
 	ProjectileMovement->bSimulationEnabled = false;
 	ProjectileMovement->StopMovementImmediately();
+	ProjectileMovement->SetComponentTickEnabled(false);
 	CollisionComponent->SetCollisionEnabled(ECollisionEnabled::NoCollision);
 
 	// make AI perception noise
