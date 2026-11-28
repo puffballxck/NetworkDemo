@@ -21,7 +21,7 @@ public class NetworkDemo : ModuleRules
 			"Slate"
 		});
 
-		PrivateDependencyModuleNames.AddRange(new string[] { });
+		PrivateDependencyModuleNames.Add("NavigationSystem");
 
 		PublicIncludePaths.AddRange(new string[] {
 			"NetworkDemo",

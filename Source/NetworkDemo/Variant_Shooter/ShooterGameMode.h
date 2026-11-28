@@ -41,6 +41,7 @@ protected:
 	virtual void InitGameState() override;
 	virtual bool ReadyToStartMatch_Implementation() override;
 	virtual void FailedToRestartPlayer(AController* NewPlayer) override;
+	virtual void HandleMatchHasStarted() override;
 	virtual void HandleMatchHasEnded() override;
 
 	/** 结算后的服务端扩展点，由房间流程接管。 */

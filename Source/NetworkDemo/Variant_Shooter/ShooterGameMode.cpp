@@ -1,6 +1,7 @@
 // Copyright Epic Games, Inc. All Rights Reserved.
 
 #include "ShooterGameMode.h"
+#include "AI/ShooterHostile.h"
 #include "Combat/ShooterCombat.h"
 #include "EngineUtils.h"
 #include "GameFramework/PlayerController.h"
@@ -167,6 +168,17 @@ void AShooterGameMode::FailedToRestartPlayer(AController* NewPlayer)
 	QueuePlayerRestart(NewPlayer, 0.5f);
 }
 
+void AShooterGameMode::HandleMatchHasStarted()
+{
+	Super::HandleMatchHasStarted();
+
+	// 场景预放置的 AI 可以先完成 Possess，等对局开始后再运行 StateTree。
+	for (TActorIterator<AShooterHostile> Hostile(GetWorld()); Hostile; ++Hostile)
+	{
+		Hostile->StartMatchAI();
+	}
+}
+
 void AShooterGameMode::HandleMatchHasEnded()
 {
 	// 取消待执行的复活和出生重试，停止连发。
@@ -179,6 +191,11 @@ void AShooterGameMode::HandleMatchHasEnded()
 	for (TActorIterator<AShooterWeapon> Weapon(GetWorld()); Weapon; ++Weapon)
 	{
 		Weapon->StopFiring();
+	}
+
+	for (TActorIterator<AShooterHostile> Hostile(GetWorld()); Hostile; ++Hostile)
+	{
+		Hostile->StopMatchAI();
 	}
 
 	Super::HandleMatchHasEnded();
