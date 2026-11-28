@@ -20,6 +20,7 @@ public:
 	bool AcquireTarget();
 	AShooterCharacter* GetLivingTarget();
 	void UpdateChase(AShooterCharacter& Target);
+	void UpdateRetreat(float MinimumDistance);
 
 protected:
 	virtual void OnPossess(APawn* InPawn) override;
@@ -33,6 +34,7 @@ private:
 	double NextMoveRequestTime = 0.0;
 
 	bool IsLivingPlayerTarget(const AShooterCharacter* Target) const;
+	AShooterCharacter* FindNearestLivingPlayer() const;
 	void ClearTarget();
 
 	UFUNCTION()

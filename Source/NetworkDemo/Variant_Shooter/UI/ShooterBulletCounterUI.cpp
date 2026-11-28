@@ -3,6 +3,7 @@
 
 #include "ShooterBulletCounterUI.h"
 #include "Combat/HealthComponent.h"
+#include "Components/ProgressBar.h"
 #include "Components/TextBlock.h"
 #include "ShooterCharacter.h"
 
@@ -17,13 +18,14 @@ void UShooterBulletCounterUI::NativeConstruct()
 		return;
 	}
 
+	DisplayedLifeBar = Cast<UProgressBar>(GetWidgetFromName(TEXT("LifeBar")));
 	SetDisplayedPawn(GetOwningPlayerPawn());
 }
 
 void UShooterBulletCounterUI::NativeDestruct()
 {
 	UnbindCharacter();
-
+	DisplayedLifeBar = nullptr;
 	Super::NativeDestruct();
 }
 
@@ -68,7 +70,16 @@ void UShooterBulletCounterUI::OnPawnHealthChanged(float PreviousHealth, float Cu
 {
 	if (const AShooterCharacter* Character = DisplayedCharacter.Get())
 	{
-		BP_Damaged(Character->GetHealthComponent()->GetHealthPercent());
+		const float HealthPercent = Character->GetHealthComponent()->GetHealthPercent();
+		// 治疗直接更新 Designer 的血条，扣血仍由蓝图播放原有受击动画。
+		if (CurrentHealth >= PreviousHealth && DisplayedLifeBar)
+		{
+			DisplayedLifeBar->SetPercent(HealthPercent);
+		}
+		else
+		{
+			BP_Damaged(HealthPercent);
+		}
 	}
 }
 
@@ -78,6 +89,14 @@ void UShooterBulletCounterUI::SetPersonalStats(int32 KillCount, int32 KillGoal, 
 	{
 		PersonalStatsText->SetText(FText::Format(LOCTEXT("PersonalStats", "Kills: {0} / {1}   Deaths: {2}"),
 			KillCount, KillGoal, DeathCount));
+	}
+}
+
+void UShooterBulletCounterUI::SetMonsterPopulation(int32 Count, int32 Limit)
+{
+	if (MonsterCountText)
+	{
+		MonsterCountText->SetText(FText::Format(LOCTEXT("MonsterCount", "Monsters: {0} / {1}"), Count, Limit));
 	}
 }
 

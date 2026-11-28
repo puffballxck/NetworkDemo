@@ -88,6 +88,7 @@ protected:
 
 	/** 收到复制通知后刷新个人 HUD、已打开的计分板和结算界面。 */
 	void RefreshMatchUI();
+	void RefreshMonsterPopulation();
 	void ToggleScoreboard();
 	void RefreshMatchResult(const AShooterGameState* GameState, const AShooterPlayerState* LocalState);
 

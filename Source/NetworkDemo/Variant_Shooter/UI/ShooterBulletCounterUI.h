@@ -7,6 +7,7 @@
 #include "ShooterBulletCounterUI.generated.h"
 
 class AShooterCharacter;
+class UProgressBar;
 class UTextBlock;
 
 /**
@@ -33,6 +34,9 @@ public:
 	/** 使用控制器收到的复制数据刷新个人战绩文本。 */
 	void SetPersonalStats(int32 KillCount, int32 KillGoal, int32 DeathCount);
 
+	/** 根据 GameState 已复制的数量和上限更新本地 HUD。 */
+	void SetMonsterPopulation(int32 Count, int32 Limit);
+
 protected:
 	virtual void NativeConstruct() override;
 	virtual void NativeDestruct() override;
@@ -41,6 +45,13 @@ private:
 	/** 在现有 Widget Blueprint 中放置同名 TextBlock 即可接入。 */
 	UPROPERTY(meta=(BindWidgetOptional))
 	TObjectPtr<UTextBlock> PersonalStatsText;
+
+	UPROPERTY(meta=(BindWidgetOptional))
+	TObjectPtr<UTextBlock> MonsterCountText;
+
+	/** 缓存 Designer 已有的血条，治疗时跳过受击动画。 */
+	UPROPERTY(Transient)
+	TObjectPtr<UProgressBar> DisplayedLifeBar;
 
 	TWeakObjectPtr<AShooterCharacter> DisplayedCharacter;
 

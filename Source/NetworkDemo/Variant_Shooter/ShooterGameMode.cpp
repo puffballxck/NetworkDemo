@@ -2,6 +2,7 @@
 
 #include "ShooterGameMode.h"
 #include "AI/ShooterHostile.h"
+#include "Combat/HealthComponent.h"
 #include "Combat/ShooterCombat.h"
 #include "EngineUtils.h"
 #include "GameFramework/PlayerController.h"
@@ -25,6 +26,7 @@ void AShooterGameMode::InitGameState()
 	{
 		ShooterGameState->SetKillGoal(KillGoal);
 	}
+	PublishMonsterPopulation();
 }
 
 bool AShooterGameMode::ReadyToStartMatch_Implementation()
@@ -69,7 +71,19 @@ void AShooterGameMode::Logout(AController* Exiting)
 
 void AShooterGameMode::HandleDamageResolved(const FShooterDamageResult& Result)
 {
-	if (!IsMatchInProgress() || !Result.bKilled)
+	if (!IsMatchInProgress())
+	{
+		return;
+	}
+
+	// Monster 命中先于致死检查处理，所以普通命中也能回血，并直接跳过真人计分。
+	if (Cast<AShooterMonster>(Result.Victim.Get()))
+	{
+		ApplyMonsterLifeSteal(Result);
+		return;
+	}
+
+	if (!Result.bKilled)
 	{
 		return;
 	}
@@ -100,6 +114,86 @@ void AShooterGameMode::HandleDamageResolved(const FShooterDamageResult& Result)
 		ShooterGameState->SetWinner(Killer);
 		EndMatch();
 	}
+}
+
+void AShooterGameMode::ApplyMonsterLifeSteal(const FShooterDamageResult& Result) const
+{
+	if (Result.AppliedDamage <= 0.0f || Result.Source.Role != EShooterCombatRole::Player || LifeStealRate <= 0.0f)
+	{
+		return;
+	}
+
+	const AShooterPlayerState* ShooterState = Cast<AShooterPlayerState>(Result.Source.PlayerState.Get());
+	const APlayerController* Player = Cast<APlayerController>(Result.Source.Controller.Get());
+	const AShooterCharacter* Attacker = Cast<AShooterCharacter>(Result.Source.Attacker.Get());
+	const AShooterGameState* ShooterGameState = GetGameState<AShooterGameState>();
+
+	// 投射物记录的是发射时的 Pawn。延迟命中不会给复活后的新 Pawn 回血。
+	if (IsValid(Attacker) && IsValid(Player) && IsValid(ShooterState) && ShooterState->IsMatchParticipant() &&
+		Player->GetPawn() == Attacker && Player->GetPlayerState<AShooterPlayerState>() == ShooterState &&
+		ShooterGameState && ShooterGameState->PlayerArray.Contains(ShooterState))
+	{
+		// AppliedDamage 已截断溢出伤害，Heal 负责满血上限与死亡保护。
+		Attacker->GetHealthComponent()->Heal(Result.AppliedDamage * LifeStealRate);
+	}
+}
+
+int32 AShooterGameMode::GetAvailableMonsterSlots() const
+{
+	return bClearingMonsters || HasMatchEnded() ? 0 : FMath::Max(0, FMath::Max(0, MonsterLimit) - LivingMonsters.Num());
+}
+
+bool AShooterGameMode::RegisterMonster(AShooterMonster& Monster)
+{
+	const TWeakObjectPtr<AShooterMonster> Entry(&Monster);
+	if (LivingMonsters.Contains(Entry))
+	{
+		return true;
+	}
+	if (!Monster.IsAlive() || GetAvailableMonsterSlots() <= 0)
+	{
+		return false;
+	}
+
+	LivingMonsters.Add(Entry);
+	PublishMonsterPopulation();
+	return true;
+}
+
+void AShooterGameMode::UnregisterMonster(AShooterMonster& Monster)
+{
+	// 死亡先释放名额，随后 EndPlay 再次进入时集合已无此对象。
+	if (LivingMonsters.Remove(TWeakObjectPtr<AShooterMonster>(&Monster)) > 0 && !bClearingMonsters)
+	{
+		PublishMonsterPopulation();
+	}
+}
+
+void AShooterGameMode::PublishMonsterPopulation()
+{
+	if (AShooterGameState* ShooterGameState = GetGameState<AShooterGameState>())
+	{
+		ShooterGameState->SetMonsterPopulation(LivingMonsters.Num(), FMath::Max(0, MonsterLimit));
+	}
+}
+
+void AShooterGameMode::ClearMonsters()
+{
+	if (bClearingMonsters)
+	{
+		return;
+	}
+
+	{
+		// 清场期间拒绝重入生成。死亡后仍在播放表现的尸体也一并销毁。
+		TGuardValue<bool> ClearingGuard(bClearingMonsters, true);
+		for (TActorIterator<AShooterMonster> Monster(GetWorld()); Monster; ++Monster)
+		{
+			Monster->Destroy();
+		}
+	}
+	// 清场期间每次 EndPlay 只移除实例，整批结束后统一发布数量。
+	PublishMonsterPopulation();
 }
 
 void AShooterGameMode::QueuePlayerRestart(AController* Player, float Delay)
@@ -198,6 +292,7 @@ void AShooterGameMode::HandleMatchHasEnded()
 		Hostile->StopMatchAI();
 	}
 
+	ClearMonsters();
 	Super::HandleMatchHasEnded();
 }
 

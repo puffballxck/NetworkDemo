@@ -33,7 +33,20 @@ struct FShooterMatchResult
 
 DECLARE_MULTICAST_DELEGATE(FShooterMatchDataChanged);
 
-/** 复制胜利目标和结算结果，沿用 UE 的 MatchState 与 PlayerArray。 */
+/** 同一属性承载数量和上限，客户端始终用成对的数据刷新 HUD。 */
+USTRUCT()
+struct FShooterMonsterPopulation
+{
+	GENERATED_BODY()
+
+	UPROPERTY()
+	int32 Count = 0;
+
+	UPROPERTY()
+	int32 Limit = 100;
+};
+
+/** 复制胜利目标、结算结果和 Monster 数量。 */
 UCLASS()
 class NETWORKDEMO_API AShooterGameState : public AGameState
 {
@@ -54,8 +67,17 @@ public:
 	UFUNCTION(BlueprintPure, Category="Match")
 	FString GetWinnerName() const { return MatchResult.WinnerName; }
 
+	UFUNCTION(BlueprintPure, Category="Match|Monsters")
+	int32 GetMonsterCount() const { return MonsterPopulation.Count; }
+
+	UFUNCTION(BlueprintPure, Category="Match|Monsters")
+	int32 GetMonsterLimit() const { return MonsterPopulation.Limit; }
+
 	/** 有阶段、名单、战绩或结算数据变化时通知本地 HUD。 */
 	FShooterMatchDataChanged OnMatchDataChanged;
+
+	/** 数量变化单独通知战斗 HUD，避免刷计分板和结算界面。 */
+	FShooterMatchDataChanged OnMonsterPopulationChanged;
 
 	/** 沿用原生名单的增删，只在名单实际变化时通知界面。 */
 	virtual void AddPlayerState(APlayerState* PlayerState) override;
@@ -70,6 +92,7 @@ private:
 
 	void SetKillGoal(int32 NewKillGoal);
 	void SetWinner(AShooterPlayerState* Winner);
+	void SetMonsterPopulation(int32 Count, int32 Limit);
 
 	UPROPERTY(ReplicatedUsing=OnRep_MatchData)
 	int32 KillGoal = 10;
@@ -77,6 +100,12 @@ private:
 	UPROPERTY(ReplicatedUsing=OnRep_MatchData)
 	FShooterMatchResult MatchResult;
 
+	UPROPERTY(ReplicatedUsing=OnRep_MonsterPopulation)
+	FShooterMonsterPopulation MonsterPopulation;
+
 	UFUNCTION()
 	void OnRep_MatchData();
+
+	UFUNCTION()
+	void OnRep_MonsterPopulation();
 };

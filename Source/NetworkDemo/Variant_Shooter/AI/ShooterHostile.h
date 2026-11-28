@@ -7,8 +7,9 @@
 class AShooterCharacter;
 class UAnimMontage;
 class UStaticMeshComponent;
+class UShooterSummonComponent;
 
-/** Enemy 和 Monster 的复制、近战和死亡共用入口。 */
+/** Enemy 和 Monster 的复制、受伤和死亡共用入口。 */
 UCLASS(Abstract)
 class NETWORKDEMO_API AShooterHostile : public ACharacter, public IShooterCombatant
 {
@@ -30,6 +31,7 @@ protected:
 	virtual void PostInitializeComponents() override;
 	virtual void HandleServerDeath();
 	virtual USceneComponent* GetPresentationMesh() const;
+	virtual bool CanAttackPlayers() const { return true; }
 
 	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category="Components")
 	TObjectPtr<UHealthComponent> HealthComponent;
@@ -79,15 +81,21 @@ class NETWORKDEMO_API AShooterEnemy : public AShooterHostile
 	GENERATED_BODY()
 
 public:
+	AShooterEnemy();
 	virtual EShooterCombatRole GetCombatRole_Implementation() const override { return EShooterCombatRole::Enemy; }
 	virtual void StopMatchAI() override;
+	UShooterSummonComponent* GetSummonComponent() const { return SummonComponent; }
 
 protected:
 	virtual void BeginPlay() override;
 	virtual void EndPlay(const EEndPlayReason::Type EndPlayReason) override;
 	virtual void HandleServerDeath() override;
+	virtual bool CanAttackPlayers() const override { return false; }
 
 private:
+	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category="Components", meta=(AllowPrivateAccess="true"))
+	TObjectPtr<UShooterSummonComponent> SummonComponent;
+
 	UPROPERTY(EditDefaultsOnly, Category="Respawn", meta=(ClampMin="0.1", Units="s"))
 	float RespawnDelay = 5.0f;
 
@@ -111,6 +119,9 @@ public:
 	virtual EShooterCombatRole GetCombatRole_Implementation() const override { return EShooterCombatRole::Monster; }
 
 protected:
+	virtual void BeginPlay() override;
+	virtual void EndPlay(const EEndPlayReason::Type EndPlayReason) override;
+	virtual void HandleServerDeath() override;
 	virtual USceneComponent* GetPresentationMesh() const override;
 
 private:

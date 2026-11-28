@@ -134,8 +134,11 @@ void AShooterPlayerController::BindMatchGameState(AGameStateBase* GameState)
 	if (AShooterGameState* ShooterState = BoundMatchGameState.Get())
 	{
 		ShooterState->OnMatchDataChanged.AddUObject(this, &AShooterPlayerController::RefreshMatchUI);
+		ShooterState->OnMonsterPopulationChanged.AddUObject(this, &AShooterPlayerController::RefreshMonsterPopulation);
 	}
 	RefreshMatchUI();
+	// GameState 可能在 HUD 绑定前已经收到数量，先读一次当前值。
+	RefreshMonsterPopulation();
 }
 
 void AShooterPlayerController::UnbindMatchGameState()
@@ -143,6 +146,7 @@ void AShooterPlayerController::UnbindMatchGameState()
 	if (AShooterGameState* ShooterState = BoundMatchGameState.Get())
 	{
 		ShooterState->OnMatchDataChanged.RemoveAll(this);
+		ShooterState->OnMonsterPopulationChanged.RemoveAll(this);
 	}
 	BoundMatchGameState.Reset();
 }
@@ -162,6 +166,14 @@ void AShooterPlayerController::RefreshMatchUI()
 		ScoreboardUI->RefreshScoreboard(GameState, LocalState);
 	}
 	RefreshMatchResult(GameState, LocalState);
+}
+
+void AShooterPlayerController::RefreshMonsterPopulation()
+{
+	if (const AShooterGameState* GameState = BoundMatchGameState.Get(); GameState && IsValid(BulletCounterUI))
+	{
+		BulletCounterUI->SetMonsterPopulation(GameState->GetMonsterCount(), GameState->GetMonsterLimit());
+	}
 }
 
 void AShooterPlayerController::ToggleScoreboard()

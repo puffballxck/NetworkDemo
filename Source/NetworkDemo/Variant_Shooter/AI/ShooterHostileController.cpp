@@ -7,6 +7,7 @@
 #include "GameFramework/CharacterMovementComponent.h"
 #include "GameFramework/PlayerController.h"
 #include "Navigation/PathFollowingComponent.h"
+#include "NavigationSystem.h"
 #include "ShooterCharacter.h"
 #include "ShooterPlayerState.h"
 
@@ -20,7 +21,11 @@ AShooterHostileController::AShooterHostileController()
 void AShooterHostileController::OnPossess(APawn* InPawn)
 {
 	Super::OnPossess(InPawn);
-	StartCombat();
+	// 初次 Possess 可能早于 BeginPlay。首次启动由 Pawn 完成，Monster 需先占用全局名额。
+	if (InPawn->HasActorBegunPlay())
+	{
+		StartCombat();
+	}
 }
 
 void AShooterHostileController::OnUnPossess()
@@ -73,7 +78,19 @@ bool AShooterHostileController::AcquireTarget()
 		return true;
 	}
 
-	// 只在没有有效目标时扫描玩家控制器；不轮询世界里的 Pawn，也不反复抢目标。
+	// Monster 只在丢失目标时重新查找，维持追击目标的稳定性。
+	AShooterCharacter* Nearest = FindNearestLivingPlayer();
+	if (Nearest)
+	{
+		CurrentTarget = Nearest;
+		Nearest->OnDestroyed.AddUniqueDynamic(this, &AShooterHostileController::HandleTargetDestroyed);
+		Nearest->GetHealthComponent()->OnDeath.AddUniqueDynamic(this, &AShooterHostileController::HandleTargetDeath);
+	}
+	return Nearest != nullptr;
+}
+
+AShooterCharacter* AShooterHostileController::FindNearestLivingPlayer() const
+{
 	const FVector Origin = GetPawn()->GetActorLocation();
 	AShooterCharacter* Nearest = nullptr;
 	double NearestDistanceSq = TNumericLimits<double>::Max();
@@ -92,13 +109,7 @@ bool AShooterHostileController::AcquireTarget()
 		}
 	}
 
-	if (Nearest)
-	{
-		CurrentTarget = Nearest;
-		Nearest->OnDestroyed.AddUniqueDynamic(this, &AShooterHostileController::HandleTargetDestroyed);
-		Nearest->GetHealthComponent()->OnDeath.AddUniqueDynamic(this, &AShooterHostileController::HandleTargetDeath);
-	}
-	return Nearest != nullptr;
+	return Nearest;
 }
 
 AShooterCharacter* AShooterHostileController::GetLivingTarget()
@@ -121,6 +132,58 @@ void AShooterHostileController::UpdateChase(AShooterCharacter& Target)
 	{
 		NextMoveRequestTime = Now + FMath::FRandRange(0.8f, 1.2f);
 		MoveToActor(&Target, 30.0f, true, true, false);
+	}
+}
+
+void AShooterHostileController::UpdateRetreat(float MinimumDistance)
+{
+	// 每次重新找最近的玩家，避免另一名玩家从侧后方接近时仍根据旧目标撤离。
+	const AShooterCharacter* Nearest = FindNearestLivingPlayer();
+	const bool bPathIdle = GetMoveStatus() == EPathFollowingStatus::Idle;
+	const APawn* Enemy = GetPawn();
+	const FVector PlayerOffset = Nearest ? Enemy->GetActorLocation() - Nearest->GetActorLocation() : FVector::ZeroVector;
+	// 保持距离按地面水平距离计算。
+	const double Distance = PlayerOffset.Size2D();
+	if (!Nearest || Distance >= MinimumDistance)
+	{
+		if (!bPathIdle)
+		{
+			StopMovement();
+		}
+		return;
+	}
+
+	const double Now = GetWorld()->GetTimeSeconds();
+	// 路径进行中不重复提交，寻路尝试之间至少间隔一秒。
+	if (!bPathIdle || Now < NextMoveRequestTime)
+	{
+		return;
+	}
+	NextMoveRequestTime = Now + 1.0;
+
+	const FVector Origin = Enemy->GetNavAgentLocation();
+	const FVector Away = PlayerOffset.GetSafeNormal2D(UE_SMALL_NUMBER, Enemy->GetActorForwardVector());
+	// 多退一小段作为缓冲，同时限制单次撤离距离。
+	const double RetreatDistance = FMath::Clamp(MinimumDistance - Distance + 150.0, 250.0, 700.0);
+	UNavigationSystemV1* Nav = FNavigationSystem::GetCurrent<UNavigationSystemV1>(GetWorld());
+	const ANavigationData* NavData = Nav ? Nav->GetNavDataForProps(Enemy->GetNavAgentPropertiesRef(), Origin) : nullptr;
+	if (!NavData)
+	{
+		return;
+	}
+
+	// 先试背离玩家的方向，再试左右两个方向，每次只尝试少量完整路径。
+	for (const float Heading : {0.0f, -65.0f, 65.0f})
+	{
+		const FVector Candidate = Origin + Away.RotateAngleAxis(Heading, FVector::UpVector) * RetreatDistance;
+		FNavLocation Projected;
+		if (Nav->ProjectPointToNavigation(Candidate, Projected, FVector(100.0, 100.0, 150.0), NavData) &&
+			FVector::DistSquared2D(Projected.Location, Nearest->GetActorLocation()) > FMath::Square(Distance + 75.0) &&
+			MoveToLocation(Projected.Location, 40.0f, false, true, false, false, nullptr, false) ==
+				EPathFollowingRequestResult::RequestSuccessful)
+		{
+			return;
+		}
 	}
 }
 

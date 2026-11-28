@@ -2,6 +2,7 @@
 
 #include "AI/ShooterHostile.h"
 #include "AI/ShooterHostileController.h"
+#include "AI/ShooterSummonComponent.h"
 #include "ShooterCharacter.h"
 #include "StateTreeExecutionContext.h"
 
@@ -71,4 +72,48 @@ void FShooterHostilePhaseTask::ExitState(FStateTreeExecutionContext& Context,
 			AI->StopMovement();
 		}
 	}
+}
+
+FShooterEnemySummonTask::FShooterEnemySummonTask()
+{
+	// 随当前状态更新，召唤任务不会自行要求每帧运行。
+	bConsideredForScheduling = false;
+#if WITH_EDITORONLY_DATA
+	// 召唤作为后台任务运行，其结果不参与 StateTree 的完成判定。
+	bConsideredForCompletion = false;
+#endif
+}
+
+EStateTreeRunStatus FShooterEnemySummonTask::EnterState(FStateTreeExecutionContext& Context,
+	const FStateTreeTransitionResult& Transition) const
+{
+	UObject* Owner = Context.GetOwner();
+	const AShooterHostileController* AI = Cast<AShooterHostileController>(Owner);
+	const AShooterEnemy* Enemy = AI ? Cast<AShooterEnemy>(AI->GetPawn()) : nullptr;
+	Context.GetInstanceData(*this).Summon = Enemy ? Enemy->GetSummonComponent() : nullptr;
+	return EStateTreeRunStatus::Running;
+}
+
+EStateTreeRunStatus FShooterEnemySummonTask::Tick(FStateTreeExecutionContext& Context, float DeltaTime) const
+{
+	if (UShooterSummonComponent* Summon = Context.GetInstanceData(*this).Summon.Get())
+	{
+		// Task 只转发更新，冷却与服务端权限由组件统一校验。
+		Summon->TrySummon();
+	}
+	return EStateTreeRunStatus::Running;
+}
+
+EStateTreeRunStatus FShooterEnemyKeepDistanceTask::Tick(FStateTreeExecutionContext& Context, float DeltaTime) const
+{
+	UObject* Owner = Context.GetOwner();
+	AShooterHostileController* AI = Cast<AShooterHostileController>(Owner);
+	const AShooterEnemy* Enemy = AI ? Cast<AShooterEnemy>(AI->GetPawn()) : nullptr;
+	if (!Enemy || !Enemy->IsAlive() || !ShooterCombat::IsCombatActive(Enemy->GetWorld()))
+	{
+		return EStateTreeRunStatus::Stopped;
+	}
+
+	AI->UpdateRetreat(Context.GetInstanceData(*this).MinimumDistance);
+	return EStateTreeRunStatus::Running;
 }

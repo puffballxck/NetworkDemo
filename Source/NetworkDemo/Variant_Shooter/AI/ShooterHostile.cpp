@@ -1,6 +1,7 @@
 #include "AI/ShooterHostile.h"
 
 #include "AI/ShooterHostileController.h"
+#include "AI/ShooterSummonComponent.h"
 #include "Combat/HealthComponent.h"
 #include "Components/CapsuleComponent.h"
 #include "Components/SkeletalMeshComponent.h"
@@ -10,6 +11,7 @@
 #include "Kismet/GameplayStatics.h"
 #include "NavigationSystem.h"
 #include "ShooterCharacter.h"
+#include "ShooterGameMode.h"
 #include "TimerManager.h"
 
 AShooterHostile::AShooterHostile()
@@ -83,7 +85,7 @@ bool AShooterHostile::IsInAttackRange(const AShooterCharacter& Target) const
 
 void AShooterHostile::TryAttack(AShooterCharacter& Target)
 {
-	if (!HasAuthority() || !IsAlive() || Target.IsDead() || !ShooterCombat::IsCombatActive(GetWorld()) ||
+	if (!CanAttackPlayers() || !HasAuthority() || !IsAlive() || Target.IsDead() || !ShooterCombat::IsCombatActive(GetWorld()) ||
 		!ShooterCombat::AreHostile(this, &Target) || GetWorld()->GetTimeSeconds() < NextAttackTime)
 	{
 		return;
@@ -173,6 +175,11 @@ void AShooterHostile::HandleServerDeath()
 	SetLifeSpan(1.0f);
 }
 
+AShooterEnemy::AShooterEnemy()
+{
+	SummonComponent = CreateDefaultSubobject<UShooterSummonComponent>(TEXT("SummonComponent"));
+}
+
 void AShooterEnemy::BeginPlay()
 {
 	Super::BeginPlay();
@@ -180,6 +187,7 @@ void AShooterEnemy::BeginPlay()
 	{
 		SpawnOrigin = GetActorLocation();
 	}
+	StartMatchAI();
 }
 
 void AShooterEnemy::EndPlay(const EEndPlayReason::Type EndPlayReason)
@@ -200,6 +208,12 @@ void AShooterEnemy::StopMatchAI()
 
 void AShooterEnemy::HandleServerDeath()
 {
+	// 任一 Enemy 死亡都会先清掉全场 Monster，包括地图预放置的实例。
+	if (AShooterGameMode* GameMode = GetWorld()->GetAuthGameMode<AShooterGameMode>())
+	{
+		GameMode->ClearMonsters();
+	}
+
 	if (SpawnOrigin.IsSet() && ShooterCombat::IsCombatActive(GetWorld()))
 	{
 		GetWorldTimerManager().SetTimer(RespawnTimer, this, &AShooterEnemy::Respawn, RespawnDelay);
@@ -257,6 +271,47 @@ AShooterMonster::AShooterMonster()
 	MonsterMesh->SetCanEverAffectNavigation(false);
 	HealthComponent->DefaultMaxHealth = 60.0f;
 	AttackDamage = 20.0f;
+}
+
+void AShooterMonster::BeginPlay()
+{
+	Super::BeginPlay();
+	if (HasAuthority())
+	{
+		AShooterGameMode* GameMode = GetWorld()->GetAuthGameMode<AShooterGameMode>();
+		// 预放置和运行时生成共用此入口，满员时该实例无需启动 AI。
+		if (!GameMode || !GameMode->RegisterMonster(*this))
+		{
+			Destroy();
+			return;
+		}
+
+		// 每次有效扣血都会提交给 GameMode，吸血包含非致命命中。
+		HealthComponent->OnDamageResolved.AddUniqueDynamic(GameMode, &AShooterGameMode::HandleDamageResolved);
+		// SpawnActor 中先占名额，再启动已经完成 Possess 的 AI。
+		StartMatchAI();
+	}
+}
+
+void AShooterMonster::EndPlay(const EEndPlayReason::Type EndPlayReason)
+{
+	// 直接销毁也要释放名额，正常死亡后再次注销由 GameMode 去重。
+	if (AShooterGameMode* GameMode = GetWorld()->GetAuthGameMode<AShooterGameMode>())
+	{
+		HealthComponent->OnDamageResolved.RemoveDynamic(GameMode, &AShooterGameMode::HandleDamageResolved);
+		GameMode->UnregisterMonster(*this);
+	}
+	Super::EndPlay(EndPlayReason);
+}
+
+void AShooterMonster::HandleServerDeath()
+{
+	// 死亡表现可以继续播放，存活名额在血量归零时立即收回。
+	if (AShooterGameMode* GameMode = GetWorld()->GetAuthGameMode<AShooterGameMode>())
+	{
+		GameMode->UnregisterMonster(*this);
+	}
+	Super::HandleServerDeath();
 }
 
 USceneComponent* AShooterMonster::GetPresentationMesh() const
