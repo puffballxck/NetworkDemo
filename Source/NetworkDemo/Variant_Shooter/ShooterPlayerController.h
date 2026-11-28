@@ -6,14 +6,19 @@
 #include "GameFramework/PlayerController.h"
 #include "ShooterPlayerController.generated.h"
 
+class UInputAction;
 class UInputMappingContext;
-class AShooterCharacter;
+class AGameStateBase;
+class AShooterGameState;
+class AShooterPlayerState;
 class UShooterBulletCounterUI;
+class UShooterMatchResultUI;
+class UShooterScoreboardUI;
 
 /**
  *  Simple PlayerController for a first person shooter game
  *  Manages input mappings
- *  Binds the local HUD to the current pawn.
+ *  Creates the local HUD and forwards possession changes.
  */
 UCLASS(abstract, config="Game")
 class NETWORKDEMO_API AShooterPlayerController : public APlayerController
@@ -29,6 +34,10 @@ protected:
 	/** Input Mapping Contexts */
 	UPROPERTY(EditAnywhere, Category="Input|Input Mappings")
 	TArray<UInputMappingContext*> MobileExcludedMappingContexts;
+
+	/** 在控制器蓝图中指定由输入映射资产触发的计分板动作。 */
+	UPROPERTY(EditDefaultsOnly, Category="Input|Input Actions")
+	TObjectPtr<UInputAction> ToggleScoreboardAction;
 
 	/** Mobile controls widget to spawn */
 	UPROPERTY(EditAnywhere, Category="Input|Touch Controls")
@@ -46,40 +55,41 @@ protected:
 	UPROPERTY(EditAnywhere, Category="Shooter|UI")
 	TSubclassOf<UShooterBulletCounterUI> BulletCounterUIClass;
 
+	/** 按 Tab 打开的本地计分板。 */
+	UPROPERTY(EditDefaultsOnly, Category="Shooter|UI")
+	TSubclassOf<UShooterScoreboardUI> ScoreboardUIClass;
+
+	/** 服务器公布结果后在本地显示。 */
+	UPROPERTY(EditDefaultsOnly, Category="Shooter|UI")
+	TSubclassOf<UShooterMatchResultUI> MatchResultUIClass;
+
 	/** Pointer to the bullet counter UI widget */
 	UPROPERTY()
 	TObjectPtr<UShooterBulletCounterUI> BulletCounterUI;
 
-	/** 当前本地控制器已经绑定 HUD 委托的角色，换 Pawn 时用于解除旧监听 */
-	TWeakObjectPtr<AShooterCharacter> BoundShooterCharacter;
+	UPROPERTY(Transient)
+	TObjectPtr<UShooterScoreboardUI> ScoreboardUI;
 
-	FTimerHandle SpawnRetryTimer;
+	UPROPERTY(Transient)
+	TObjectPtr<UShooterMatchResultUI> MatchResultUI;
+
+	TWeakObjectPtr<AShooterGameState> BoundMatchGameState;
 
 	/** Initialize input bindings */
 	virtual void SetupInputComponent() override;
 
-	virtual void OnPossess(APawn* InPawn) override;
+	virtual void EndPlay(const EEndPlayReason::Type EndPlayReason) override;
 	virtual void SetPawn(APawn* InPawn) override;
-	virtual void FailedToSpawnPawn() override;
+	virtual void OnRep_PlayerState() override;
 
-	/** 为本地控制器绑定角色 HUD 委托 */
-	void BindLocalCharacterDelegates(AShooterCharacter* ShooterCharacter);
+	/** GameState 到达或替换时，切换本地界面的数据订阅。 */
+	void BindMatchGameState(AGameStateBase* GameState);
+	void UnbindMatchGameState();
 
-	/** 解除当前角色上的 HUD 委托 */
-	void UnbindLocalCharacterDelegates();
-
-	/** 出生点暂时不可用时由服务器重试。 */
-	void RetrySpawn();
-
-	/** 收到角色弹药数量变化通知后刷新本地 HUD */
-	UFUNCTION()
-	void OnBulletCountUpdated(int32 MagazineSize, int32 Bullets);
-
-	/** 收到属性组件通知后，使用当前 Pawn 的生命百分比刷新 HUD。 */
-	UFUNCTION()
-	void OnPawnHealthChanged(float PreviousHealth, float CurrentHealth);
-
-	void UpdateHealthHUD(float LifePercent);
+	/** 收到复制通知后刷新个人 HUD、已打开的计分板和结算界面。 */
+	void RefreshMatchUI();
+	void ToggleScoreboard();
+	void RefreshMatchResult(const AShooterGameState* GameState, const AShooterPlayerState* LocalState);
 
 	/** Returns true if the player should use UMG touch controls */
 	bool ShouldUseTouchControls() const;

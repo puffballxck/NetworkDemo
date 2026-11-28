@@ -8,7 +8,6 @@
 #include "Camera/CameraComponent.h"
 #include "Kismet/KismetMathLibrary.h"
 #include "Engine/World.h"
-#include "ShooterGameMode.h"
 #include "Components/CapsuleComponent.h"
 #include "GameFramework/CharacterMovementComponent.h"
 #include "TimerManager.h"
@@ -187,11 +186,6 @@ void AShooterNPC::HandleDeath()
 			Weapon->DeactivateWeapon();
 		}
 		OnPawnDeath.Broadcast();
-
-		if (AShooterGameMode* GameMode = GetWorld()->GetAuthGameMode<AShooterGameMode>())
-		{
-			GameMode->RecordStandaloneDeath(EShooterCombatRole::Enemy);
-		}
 
 		if (DeferredDestructionTime > 0.0f)
 		{

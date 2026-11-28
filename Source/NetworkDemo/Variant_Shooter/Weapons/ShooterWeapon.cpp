@@ -2,6 +2,7 @@
 
 
 #include "ShooterWeapon.h"
+#include "Combat/ShooterCombat.h"
 #include "Kismet/KismetMathLibrary.h"
 #include "Engine/World.h"
 #include "ShooterProjectile.h"
@@ -143,7 +144,7 @@ void AShooterWeapon::DeactivateWeapon()
 
 void AShooterWeapon::StartFiring()
 {
-	if (!HasAuthority() || IsHidden())
+	if (!HasAuthority() || IsHidden() || !ShooterCombat::IsCombatActive(GetWorld()))
 	{
 		return;
 	}
@@ -172,6 +173,13 @@ void AShooterWeapon::Fire()
 	IShooterWeaponHolder* Holder = Cast<IShooterWeaponHolder>(PawnOwner);
 	if (!HasAuthority() || !bIsFiring || IsHidden() || !Holder)
 	{
+		return;
+	}
+
+	// 连发回调同样受当前对局状态限制。
+	if (!ShooterCombat::IsCombatActive(GetWorld()))
+	{
+		StopFiring();
 		return;
 	}
 

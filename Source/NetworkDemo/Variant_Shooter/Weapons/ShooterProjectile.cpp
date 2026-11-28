@@ -84,6 +84,13 @@ void AShooterProjectile::NotifyHit(class UPrimitiveComponent* MyComp, AActor* Ot
 
 	bHit = true;
 
+	// 结算前发射的投射物也不能在结束后产生命中效果。
+	if (!ShooterCombat::IsCombatActive(GetWorld()))
+	{
+		Destroy();
+		return;
+	}
+
 	ProjectileMovement->bSimulationEnabled = false;
 	ProjectileMovement->StopMovementImmediately();
 	CollisionComponent->SetCollisionEnabled(ECollisionEnabled::NoCollision);
@@ -177,6 +184,12 @@ void AShooterProjectile::ExplosionCheck(const FVector& ExplosionCenter)
 
 void AShooterProjectile::ProcessHit(AActor* HitActor, UPrimitiveComponent* HitComp, const FVector& HitLocation, const FVector& HitDirection)
 {
+	// 同一次爆炸中，先结算的目标可能已让对局结束。
+	if (!ShooterCombat::IsCombatActive(GetWorld()))
+	{
+		return;
+	}
+
 	// 伤害目标可以是普通 Pawn，只要它接入公共属性组件。
 	if (IsValid(HitActor) && HitActor->FindComponentByClass<UHealthComponent>())
 	{

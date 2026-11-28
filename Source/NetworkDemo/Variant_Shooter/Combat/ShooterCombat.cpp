@@ -1,8 +1,10 @@
 #include "Combat/ShooterCombat.h"
 #include "Combat/HealthComponent.h"
+#include "Engine/World.h"
 #include "GameFramework/Controller.h"
 #include "GameFramework/Pawn.h"
 #include "GameFramework/PlayerState.h"
+#include "ShooterGameMode.h"
 #include "Weapons/ShooterProjectile.h"
 
 namespace
@@ -62,10 +64,16 @@ bool ShooterCombat::AreHostile(AActor* Attacker, const AActor* Target)
 	return IsHostileSource(CaptureSource(Attacker, nullptr, nullptr), Target);
 }
 
+bool ShooterCombat::IsCombatActive(const UWorld* World)
+{
+	const AShooterGameMode* GameMode = World ? World->GetAuthGameMode<AShooterGameMode>() : nullptr;
+	return GameMode && GameMode->IsMatchInProgress();
+}
+
 FShooterDamageResult ShooterCombat::ApplyDamage(UHealthComponent& Health, float Amount, AController* Instigator, AActor* Causer)
 {
 	AActor* Target = Health.GetOwner();
-	if (!IsValid(Target) || !Target->HasAuthority() || !Target->CanBeDamaged())
+	if (!IsValid(Target) || !Target->HasAuthority() || !Target->CanBeDamaged() || !IsCombatActive(Target->GetWorld()))
 	{
 		return {};
 	}

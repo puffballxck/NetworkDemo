@@ -15,7 +15,6 @@
 #include "Components/CapsuleComponent.h"
 #include "Engine/World.h"
 #include "Net/UnrealNetwork.h"
-#include "TimerManager.h"
 #include "ShooterGameMode.h"
 
 AShooterCharacter::AShooterCharacter()
@@ -41,14 +40,11 @@ void AShooterCharacter::PostInitializeComponents()
 {
 	Super::PostInitializeComponents();
 	HealthComponent->OnDeath.AddUniqueDynamic(this, &AShooterCharacter::HandleDeath);
-}
-
-void AShooterCharacter::EndPlay(EEndPlayReason::Type EndPlayReason)
-{
-	Super::EndPlay(EndPlayReason);
-
-	// clear the respawn timer
-	GetWorld()->GetTimerManager().ClearTimer(RespawnTimer);
+	// 伤害结果先交给服务器计分，死亡表现由 Pawn 自己处理。
+	if (AShooterGameMode* GameMode = GetWorld()->GetAuthGameMode<AShooterGameMode>())
+	{
+		HealthComponent->OnDamageResolved.AddUniqueDynamic(GameMode, &AShooterGameMode::HandleDamageResolved);
+	}
 }
 
 void AShooterCharacter::UnPossessed()
@@ -338,17 +334,7 @@ void AShooterCharacter::HandleDeath()
 
 		if (AShooterGameMode* GameMode = GetWorld()->GetAuthGameMode<AShooterGameMode>())
 		{
-			GameMode->RecordStandaloneDeath(EShooterCombatRole::Player);
-		}
-
-		// 延迟为零时也等伤害调用结束，再销毁当前 Pawn。
-		if (RespawnTime > 0.0f)
-		{
-			GetWorldTimerManager().SetTimer(RespawnTimer, this, &AShooterCharacter::OnRespawn, RespawnTime);
-		}
-		else
-		{
-			RespawnTimer = GetWorldTimerManager().SetTimerForNextTick(this, &AShooterCharacter::OnRespawn);
+			GameMode->QueuePlayerRestart(GetController(), RespawnTime);
 		}
 	}
 
@@ -359,16 +345,6 @@ void AShooterCharacter::HandleDeath()
 
 	RefreshWeaponHUD();
 	BP_OnDeath();
-}
-
-void AShooterCharacter::OnRespawn()
-{
-	AController* RespawningController = GetController();
-	AGameModeBase* GameMode = GetWorld()->GetAuthGameMode();
-	if (Destroy() && IsValid(GameMode) && IsValid(RespawningController))
-	{
-		GameMode->RestartPlayer(RespawningController);
-	}
 }
 
 bool AShooterCharacter::IsDead() const

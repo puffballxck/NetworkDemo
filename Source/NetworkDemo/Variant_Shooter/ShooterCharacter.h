@@ -77,8 +77,6 @@ protected:
 	UPROPERTY(EditAnywhere, Category ="Destruction", meta = (ClampMin = 0, ClampMax = 10, Units = "s"))
 	float RespawnTime = 5.0f;
 
-	FTimerHandle RespawnTimer;
-
 public:
 
 	/** Bullet count updated delegate */
@@ -90,9 +88,6 @@ public:
 protected:
 
 	virtual void PostInitializeComponents() override;
-
-	/** Gameplay cleanup */
-	virtual void EndPlay(EEndPlayReason::Type EndPlayReason) override;
 
 	virtual void UnPossessed() override;
 
@@ -193,9 +188,6 @@ protected:
 	/** Called to allow Blueprint code to react to this character's death */
 	UFUNCTION(BlueprintImplementableEvent, Category="Shooter", meta = (DisplayName = "On Death"))
 	void BP_OnDeath();
-
-	/** 销毁尸体后，由 GameMode 为原控制器重生。 */
-	void OnRespawn();
 
 public:
 
