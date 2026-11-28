@@ -3,6 +3,7 @@
 #pragma once
 
 #include "CoreMinimal.h"
+#include "Combat/ShooterCombat.h"
 #include "NetworkDemoCharacter.h"
 #include "ShooterWeaponHolder.h"
 #include "ShooterCharacter.generated.h"
@@ -14,7 +15,6 @@ class UPawnNoiseEmitterComponent;
 class FLifetimeProperty;
 
 DECLARE_DYNAMIC_MULTICAST_DELEGATE_TwoParams(FBulletCountUpdatedDelegate, int32, MagazineSize, int32, Bullets);
-DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FDamagedDelegate, float, LifePercent);
 
 /**
  *  A player controllable first person shooter character
@@ -22,13 +22,16 @@ DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FDamagedDelegate, float, LifePercent
  *  Manages health and death
  */
 UCLASS(abstract)
-class NETWORKDEMO_API AShooterCharacter : public ANetworkDemoCharacter, public IShooterWeaponHolder
+class NETWORKDEMO_API AShooterCharacter : public ANetworkDemoCharacter, public IShooterWeaponHolder, public IShooterCombatant
 {
 	GENERATED_BODY()
 	
 	/** AI Noise emitter component */
 	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category="Components", meta = (AllowPrivateAccess = "true"))
 	UPawnNoiseEmitterComponent* PawnNoiseEmitter;
+
+	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category="Components", meta=(AllowPrivateAccess="true"))
+	TObjectPtr<UHealthComponent> HealthComponent;
 
 protected:
 
@@ -52,24 +55,8 @@ protected:
 	UPROPERTY(EditAnywhere, Category ="Aim", meta = (ClampMin = 0, ClampMax = 100000, Units = "cm"))
 	float MaxAimDistance = 10000.0f;
 
-	/** Max HP this character can have */
-	UPROPERTY(EditAnywhere, Category="Health")
-	float MaxHP = 500.0f;
-
-	/** Current HP remaining to this character */
-	UPROPERTY(ReplicatedUsing=OnRep_CurrentHP)
-	float CurrentHP = 0.0f;
-
-	/** 客户端收到服务器生命值复制后更新本地 HUD */
-	UFUNCTION()
-	void OnRep_CurrentHP();
-
-	/** Team ID for this character*/
-	UPROPERTY(EditAnywhere, Category="Team")
-	uint8 TeamByte = 0;
-
 	/** Actor tag to grant this character when it dies */
-	UPROPERTY(EditAnywhere, Category="Team")
+	UPROPERTY(EditAnywhere, Category="Tags")
 	FName DeathTag = FName("Dead");
 
 	/** Tag to pass to weapons and projectiles to identify their AI perception noise as player-generated */
@@ -77,10 +64,15 @@ protected:
 	FName PlayerTag = FName("Player");
 
 	/** List of weapons picked up by the character */
-	TArray<AShooterWeapon*> OwnedWeapons;
+	UPROPERTY()
+	TArray<TObjectPtr<AShooterWeapon>> OwnedWeapons;
 
 	/** Weapon currently equipped and ready to shoot with */
+	UPROPERTY(ReplicatedUsing=OnRep_CurrentWeapon)
 	TObjectPtr<AShooterWeapon> CurrentWeapon;
+
+	UFUNCTION()
+	void OnRep_CurrentWeapon();
 
 	UPROPERTY(EditAnywhere, Category ="Destruction", meta = (ClampMin = 0, ClampMax = 10, Units = "s"))
 	float RespawnTime = 5.0f;
@@ -92,21 +84,17 @@ public:
 	/** Bullet count updated delegate */
 	FBulletCountUpdatedDelegate OnBulletCountUpdated;
 
-	/** Damaged delegate */
-	FDamagedDelegate OnDamaged;
-
-public:
-
 	/** Constructor */
 	AShooterCharacter();
 
 protected:
 
-	/** 游戏开始时由服务器权威端初始化生命值 */
-	virtual void BeginPlay() override;
+	virtual void PostInitializeComponents() override;
 
 	/** Gameplay cleanup */
 	virtual void EndPlay(EEndPlayReason::Type EndPlayReason) override;
+
+	virtual void UnPossessed() override;
 
 	/** 注册需要从服务器复制到客户端的角色属性 */
 	virtual void GetLifetimeReplicatedProps(TArray<FLifetimeProperty>& OutLifetimeProps) const override;
@@ -116,8 +104,10 @@ protected:
 
 public:
 
-	/** 仅在服务器权威端处理伤害并广播本机 HUD 更新 */
+	/** 将 UE 的伤害入口转交给公共结算。 */
 	virtual float TakeDamage(float Damage, struct FDamageEvent const& DamageEvent, AController* EventInstigator, AActor* DamageCauser) override;
+
+	virtual EShooterCombatRole GetCombatRole_Implementation() const override { return EShooterCombatRole::Player; }
 
 public:
 
@@ -132,14 +122,6 @@ public:
 
 	/** Handles jump end inputs from either controls or UI interfaces */
 	virtual void DoJumpEnd()  override;
-
-	/** 客户端请求服务器开始使用当前武器开火 */
-	UFUNCTION(Server, Reliable)
-	void ServerStartFiring();
-
-	/** 客户端请求服务器停止当前武器开火 */
-	UFUNCTION(Server, Reliable)
-	void ServerStopFiring();
 
 	/** Handles start firing input */
 	UFUNCTION(BlueprintCallable, Category="Input")
@@ -166,14 +148,13 @@ public:
 	/** Applies weapon recoil to the owner */
 	virtual void AddWeaponRecoil(float Recoil) override;
 
-	/** Updates the weapon's HUD with the current ammo count */
-	virtual void UpdateWeaponHUD(int32 CurrentAmmo, int32 MagazineSize) override;
+	virtual void OnWeaponAmmoChanged(AShooterWeapon* Weapon) override;
 
 	/** Calculates and returns the aim location for the weapon */
 	virtual FVector GetWeaponTargetLocation() override;
 
 	/** Gives a weapon of this class to the owner */
-	virtual void AddWeaponClass(const TSubclassOf<AShooterWeapon>& WeaponClass) override;
+	virtual bool AddWeaponClass(const TSubclassOf<AShooterWeapon>& WeaponClass) override;
 
 	/** Activates the passed weapon */
 	virtual void OnWeaponActivated(AShooterWeapon* Weapon) override;
@@ -188,17 +169,32 @@ public:
 
 protected:
 
+	UFUNCTION(Server, Reliable)
+	void ServerStartFiring();
+
+	UFUNCTION(Server, Reliable)
+	void ServerStopFiring();
+
+	UFUNCTION(Server, Reliable)
+	void ServerSwitchWeapon();
+
+	/** 切换服务器上的当前武器，并停止旧武器的连发。 */
+	void EquipWeapon(AShooterWeapon* Weapon);
+
+	void RefreshWeaponHUD();
+
 	/** Returns true if the character already owns a weapon of the given class */
 	AShooterWeapon* FindWeaponOfType(TSubclassOf<AShooterWeapon> WeaponClass) const;
 
-	/** Called when this character's HP is depleted */
-	void Die();
+	/** 各端应用死亡表现，服务器负责清理武器和安排重生。 */
+	UFUNCTION()
+	void HandleDeath();
 
 	/** Called to allow Blueprint code to react to this character's death */
 	UFUNCTION(BlueprintImplementableEvent, Category="Shooter", meta = (DisplayName = "On Death"))
 	void BP_OnDeath();
 
-	/** Called from the respawn timer to destroy this character and force the PC to respawn */
+	/** 销毁尸体后，由 GameMode 为原控制器重生。 */
 	void OnRespawn();
 
 public:
@@ -206,9 +202,8 @@ public:
 	/** Returns true if the character is dead */
 	bool IsDead() const;
 
-	/** 返回限制在 0 到 1 之间的当前生命百分比 */
-	float GetHealthPercent() const;
+	UHealthComponent* GetHealthComponent() const { return HealthComponent; }
 
-	/** Sets the team ID for this character */
-	void SetTeam(uint8 Team);
+	/** 供 HUD 绑定时立即读取当前武器的弹药。 */
+	void GetWeaponAmmo(int32& OutMagazineSize, int32& OutBullets) const;
 };

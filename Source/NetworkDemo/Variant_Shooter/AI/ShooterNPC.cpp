@@ -2,6 +2,7 @@
 
 
 #include "Variant_Shooter/AI/ShooterNPC.h"
+#include "Combat/HealthComponent.h"
 #include "ShooterWeapon.h"
 #include "Components/SkeletalMeshComponent.h"
 #include "Camera/CameraComponent.h"
@@ -12,9 +13,29 @@
 #include "GameFramework/CharacterMovementComponent.h"
 #include "TimerManager.h"
 
+AShooterNPC::AShooterNPC()
+{
+	bReplicates = true;
+	HealthComponent = CreateDefaultSubobject<UHealthComponent>(TEXT("HealthComponent"));
+}
+
+void AShooterNPC::PostInitializeComponents()
+{
+	Super::PostInitializeComponents();
+
+	CurrentHP = HealthComponent->GetCurrentHealth();
+	HealthComponent->OnHealthChanged.AddUniqueDynamic(this, &AShooterNPC::HandleHealthChanged);
+	HealthComponent->OnDeath.AddUniqueDynamic(this, &AShooterNPC::HandleDeath);
+}
+
 void AShooterNPC::BeginPlay()
 {
 	Super::BeginPlay();
+
+	if (!HasAuthority() || HealthComponent->IsDead() || !WeaponClass)
+	{
+		return;
+	}
 
 	// spawn the weapon
 	FActorSpawnParameters SpawnParams;
@@ -35,30 +56,17 @@ void AShooterNPC::EndPlay(const EEndPlayReason::Type EndPlayReason)
 
 float AShooterNPC::TakeDamage(float Damage, struct FDamageEvent const& DamageEvent, AController* EventInstigator, AActor* DamageCauser)
 {
-	// ignore if already dead
-	if (bIsDead)
-	{
-		return 0.0f;
-	}
-
-	// Reduce HP
-	CurrentHP -= Damage;
-
-	// Have we depleted HP?
-	if (CurrentHP <= 0.0f)
-	{
-		Die();
-	}
-
-	return Damage;
+	return ShooterCombat::ApplyDamage(*HealthComponent, Damage, EventInstigator, DamageCauser).AppliedDamage;
 }
 
 void AShooterNPC::AttachWeaponMeshes(AShooterWeapon* WeaponToAttach)
 {
 	const FAttachmentTransformRules AttachmentRule(EAttachmentRule::SnapToTarget, false);
 
-	// attach the weapon actor
-	WeaponToAttach->AttachToActor(this, AttachmentRule);
+	if (HasAuthority())
+	{
+		WeaponToAttach->AttachToActor(this, AttachmentRule);
+	}
 
 	// attach the weapon meshes
 	WeaponToAttach->GetFirstPersonMesh()->AttachToComponent(GetFirstPersonMesh(), AttachmentRule, FirstPersonWeaponSocket);
@@ -75,15 +83,15 @@ void AShooterNPC::AddWeaponRecoil(float Recoil)
 	// unused
 }
 
-void AShooterNPC::UpdateWeaponHUD(int32 CurrentAmmo, int32 MagazineSize)
+void AShooterNPC::OnWeaponAmmoChanged(AShooterWeapon* InWeapon)
 {
 	// unused
 }
 
 FVector AShooterNPC::GetWeaponTargetLocation()
 {
-	// start aiming from the camera location
-	const FVector AimSource = GetFirstPersonCameraComponent()->GetComponentLocation();
+	const bool bStandalone = IsNetMode(NM_Standalone);
+	const FVector AimSource = bStandalone ? GetFirstPersonCameraComponent()->GetComponentLocation() : GetPawnViewLocation();
 
 	FVector AimDir, AimTarget = FVector::ZeroVector;
 
@@ -104,7 +112,8 @@ FVector AShooterNPC::GetWeaponTargetLocation()
 	} else {
 
 		// no aim target, so just use the camera facing
-		AimDir = UKismetMathLibrary::RandomUnitVectorInConeInDegrees(GetFirstPersonCameraComponent()->GetForwardVector(), AimVarianceHalfAngle);
+		const FVector Forward = bStandalone ? GetFirstPersonCameraComponent()->GetForwardVector() : GetControlRotation().Vector();
+		AimDir = UKismetMathLibrary::RandomUnitVectorInConeInDegrees(Forward, AimVarianceHalfAngle);
 
 	}
 
@@ -123,9 +132,9 @@ FVector AShooterNPC::GetWeaponTargetLocation()
 	return OutHit.bBlockingHit ? OutHit.ImpactPoint : OutHit.TraceEnd;
 }
 
-void AShooterNPC::AddWeaponClass(const TSubclassOf<AShooterWeapon>& InWeaponClass)
+bool AShooterNPC::AddWeaponClass(const TSubclassOf<AShooterWeapon>& InWeaponClass)
 {
-	// unused
+	return false;
 }
 
 void AShooterNPC::OnWeaponActivated(AShooterWeapon* InWeapon)
@@ -148,28 +157,15 @@ void AShooterNPC::OnSemiWeaponRefire()
 	}
 }
 
-void AShooterNPC::Die()
+void AShooterNPC::HandleHealthChanged(float PreviousHealth, float CurrentHealth)
 {
-	// ignore if already dead
-	if (bIsDead)
-	{
-		return;
-	}
+	CurrentHP = CurrentHealth;
+}
 
-	// raise the dead flag
-	bIsDead = true;
-
+void AShooterNPC::HandleDeath()
+{
 	// grant the death tag to the character
-	Tags.Add(DeathTag);
-
-	// call the delegate
-	OnPawnDeath.Broadcast();
-
-	// increment the team score
-	if (AShooterGameMode* GM = Cast<AShooterGameMode>(GetWorld()->GetAuthGameMode()))
-	{
-		GM->IncrementTeamScore(TeamByte);
-	}
+	Tags.AddUnique(DeathTag);
 
 	// disable capsule collision
 	GetCapsuleComponent()->SetCollisionEnabled(ECollisionEnabled::NoCollision);
@@ -183,8 +179,29 @@ void AShooterNPC::Die()
 	GetMesh()->SetSimulatePhysics(true);
 	GetMesh()->SetPhysicsBlendWeight(1.0f);
 
-	// schedule actor destruction
-	GetWorld()->GetTimerManager().SetTimer(DeathTimer, this, &AShooterNPC::DeferredDestruction, DeferredDestructionTime, false);
+	if (HasAuthority())
+	{
+		StopShooting();
+		if (IsValid(Weapon))
+		{
+			Weapon->DeactivateWeapon();
+		}
+		OnPawnDeath.Broadcast();
+
+		if (AShooterGameMode* GameMode = GetWorld()->GetAuthGameMode<AShooterGameMode>())
+		{
+			GameMode->RecordStandaloneDeath(EShooterCombatRole::Enemy);
+		}
+
+		if (DeferredDestructionTime > 0.0f)
+		{
+			GetWorldTimerManager().SetTimer(DeathTimer, this, &AShooterNPC::DeferredDestruction, DeferredDestructionTime);
+		}
+		else
+		{
+			DeathTimer = GetWorldTimerManager().SetTimerForNextTick(this, &AShooterNPC::DeferredDestruction);
+		}
+	}
 }
 
 void AShooterNPC::DeferredDestruction()
@@ -194,6 +211,11 @@ void AShooterNPC::DeferredDestruction()
 
 void AShooterNPC::StartShooting(AActor* ActorToShoot)
 {
+	if (!HasAuthority() || HealthComponent->IsDead() || !IsValid(Weapon) || !ShooterCombat::AreHostile(this, ActorToShoot))
+	{
+		return;
+	}
+
 	// save the aim target
 	CurrentAimTarget = ActorToShoot;
 
@@ -209,6 +231,8 @@ void AShooterNPC::StopShooting()
 	// lower the flag
 	bIsShooting = false;
 
-	// signal the weapon
-	Weapon->StopFiring();
+	if (IsValid(Weapon))
+	{
+		Weapon->StopFiring();
+	}
 }

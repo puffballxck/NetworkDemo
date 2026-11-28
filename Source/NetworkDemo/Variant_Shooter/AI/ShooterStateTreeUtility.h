@@ -301,7 +301,7 @@ struct FStateTreeSenseEnemiesInstanceData
 	UPROPERTY(EditAnywhere, Category = Output)
 	FVector InvestigateLocation = FVector::ZeroVector;
 
-	/** Tag required on sensed actors */
+	/** 现有武器的噪声标签，仅作为间接感知的附加条件。 */
 	UPROPERTY(EditAnywhere, Category = Parameter)
 	FName SenseTag = FName("Player");
 

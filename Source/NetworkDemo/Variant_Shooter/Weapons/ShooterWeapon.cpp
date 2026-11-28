@@ -11,10 +11,14 @@
 #include "Animation/AnimInstance.h"
 #include "Components/SkeletalMeshComponent.h"
 #include "GameFramework/Pawn.h"
+#include "Net/UnrealNetwork.h"
 
 AShooterWeapon::AShooterWeapon()
 {
 	PrimaryActorTick.bCanEverTick = true;
+	bReplicates = true;
+	bNetUseOwnerRelevancy = true;
+	SetReplicateMovement(true);
 
 	// create the root
 	RootComponent = CreateDefaultSubobject<USceneComponent>(TEXT("Root"));
@@ -40,18 +44,49 @@ void AShooterWeapon::BeginPlay()
 {
 	Super::BeginPlay();
 
-	// subscribe to the owner's destroyed delegate
-	GetOwner()->OnDestroyed.AddDynamic(this, &AShooterWeapon::OnOwnerDestroyed);
+	if (HasAuthority())
+	{
+		CurrentBullets = MagazineSize;
+		if (AActor* WeaponOwner = GetOwner())
+		{
+			WeaponOwner->OnDestroyed.AddUniqueDynamic(this, &AShooterWeapon::OnOwnerDestroyed);
+		}
+	}
 
-	// cast the weapon owner
-	WeaponOwner = Cast<IShooterWeaponHolder>(GetOwner());
-	PawnOwner = Cast<APawn>(GetOwner());
+	AttachToWeaponHolder();
+}
 
-	// fill the first ammo clip
-	CurrentBullets = MagazineSize;
+void AShooterWeapon::GetLifetimeReplicatedProps(TArray<FLifetimeProperty>& OutLifetimeProps) const
+{
+	Super::GetLifetimeReplicatedProps(OutLifetimeProps);
+	DOREPLIFETIME_CONDITION(AShooterWeapon, CurrentBullets, COND_OwnerOnly);
+}
 
-	// attach the meshes to the owner
-	WeaponOwner->AttachWeaponMeshes(this);
+void AShooterWeapon::OnRep_Owner()
+{
+	Super::OnRep_Owner();
+
+	if (HasActorBegunPlay())
+	{
+		AttachToWeaponHolder();
+	}
+}
+
+void AShooterWeapon::AttachToWeaponHolder()
+{
+	if (IShooterWeaponHolder* Holder = Cast<IShooterWeaponHolder>(GetOwner()))
+	{
+		Holder->AttachWeaponMeshes(this);
+		OnRep_CurrentBullets();
+	}
+}
+
+void AShooterWeapon::OnRep_CurrentBullets()
+{
+	if (IShooterWeaponHolder* Holder = Cast<IShooterWeaponHolder>(GetOwner()))
+	{
+		Holder->OnWeaponAmmoChanged(this);
+	}
 }
 
 void AShooterWeapon::EndPlay(EEndPlayReason::Type EndPlayReason)
@@ -70,55 +105,60 @@ void AShooterWeapon::OnOwnerDestroyed(AActor* DestroyedActor)
 
 void AShooterWeapon::ActivateWeapon(const FName& OwnerTag)
 {
+	if (!HasAuthority())
+	{
+		return;
+	}
+
 	// save the owner tag for perception noise detection
 	NoiseOwnerTag = OwnerTag;
 
 	// unhide this weapon
 	SetActorHiddenInGame(false);
 
-	// notify the owner
-	WeaponOwner->OnWeaponActivated(this);
+	if (IShooterWeaponHolder* Holder = Cast<IShooterWeaponHolder>(GetOwner()))
+	{
+		Holder->OnWeaponActivated(this);
+	}
 }
 
 void AShooterWeapon::DeactivateWeapon()
 {
+	if (!HasAuthority())
+	{
+		return;
+	}
+
 	// ensure we're no longer firing this weapon while deactivated
 	StopFiring();
 
 	// hide the weapon
 	SetActorHiddenInGame(true);
 
-	// notify the owner
-	WeaponOwner->OnWeaponDeactivated(this);
+	if (IShooterWeaponHolder* Holder = Cast<IShooterWeaponHolder>(GetOwner()))
+	{
+		Holder->OnWeaponDeactivated(this);
+	}
 }
 
 void AShooterWeapon::StartFiring()
 {
-	// raise the firing flag
-	bIsFiring = true;
-
-	// check how much time has passed since we last shot
-	// this may be under the refire rate if the weapon shoots slow enough and the player is spamming the trigger
-	const float TimeSinceLastShot = GetWorld()->GetTimeSeconds() - TimeOfLastShot;
-
-	if (TimeSinceLastShot > RefireRate)
+	if (!HasAuthority() || IsHidden())
 	{
-		// fire the weapon right away
-		Fire();
-
-	} else {
-
-		// if we're full auto, schedule the next shot
-		if (bFullAuto)
-		{
-			GetWorld()->GetTimerManager().SetTimer(RefireTimer, this, &AShooterWeapon::Fire, TimeSinceLastShot, false);
-		}
-
+		return;
 	}
+
+	bIsFiring = true;
+	Fire();
 }
 
 void AShooterWeapon::StopFiring()
 {
+	if (!HasAuthority())
+	{
+		return;
+	}
+
 	// lower the firing flag
 	bIsFiring = false;
 
@@ -128,42 +168,49 @@ void AShooterWeapon::StopFiring()
 
 void AShooterWeapon::Fire()
 {
-	// ensure the player still wants to fire. They may have let go of the trigger
-	if (!bIsFiring)
+	APawn* PawnOwner = Cast<APawn>(GetOwner());
+	IShooterWeaponHolder* Holder = Cast<IShooterWeaponHolder>(PawnOwner);
+	if (!HasAuthority() || !bIsFiring || IsHidden() || !Holder)
 	{
 		return;
 	}
-	
-	// fire a projectile at the target
-	FireProjectile(WeaponOwner->GetWeaponTargetLocation());
 
-	// update the time of our last shot
-	TimeOfLastShot = GetWorld()->GetTimeSeconds();
-
-	// make noise so the AI perception system can hear us
-	MakeNoise(ShotLoudness, PawnOwner, PawnOwner->GetActorLocation(), ShotNoiseRange, NoiseOwnerTag);
-
-	// are we full auto?
-	if (bFullAuto)
+	// 请求和连发回调都遵守同一个服务器冷却时间。
+	const double Now = GetWorld()->GetTimeSeconds();
+	const float TimeRemaining = static_cast<float>(NextShotTime - Now);
+	if (TimeRemaining > 0.0f)
 	{
-		// schedule the next shot
-		GetWorld()->GetTimerManager().SetTimer(RefireTimer, this, &AShooterWeapon::Fire, RefireRate, false);
-	} else {
-
-		// for semi-auto weapons, schedule the cooldown notification
-		GetWorld()->GetTimerManager().SetTimer(RefireTimer, this, &AShooterWeapon::FireCooldownExpired, RefireRate, false);
-
+		if (bFullAuto)
+		{
+			GetWorldTimerManager().SetTimer(RefireTimer, this, &AShooterWeapon::Fire, TimeRemaining);
+		}
+		return;
 	}
+
+	const float ShotInterval = FMath::Max(RefireRate, UE_KINDA_SMALL_NUMBER);
+	NextShotTime = Now + ShotInterval;
+
+	FireProjectile(Holder->GetWeaponTargetLocation());
+
+	const auto Refire = bFullAuto ? &AShooterWeapon::Fire : &AShooterWeapon::FireCooldownExpired;
+	GetWorldTimerManager().SetTimer(RefireTimer, this, Refire, ShotInterval);
 }
 
 void AShooterWeapon::FireCooldownExpired()
 {
-	// notify the owner
-	WeaponOwner->OnSemiWeaponRefire();
+	if (IShooterWeaponHolder* Holder = Cast<IShooterWeaponHolder>(GetOwner()))
+	{
+		Holder->OnSemiWeaponRefire();
+	}
 }
 
 void AShooterWeapon::FireProjectile(const FVector& TargetLocation)
 {
+	if (CurrentBullets <= 0 || !ProjectileClass)
+	{
+		return;
+	}
+
 	// get the projectile transform
 	FTransform ProjectileTransform = CalculateProjectileSpawnTransform(TargetLocation);
 	
@@ -172,21 +219,17 @@ void AShooterWeapon::FireProjectile(const FVector& TargetLocation)
 	SpawnParams.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
 	SpawnParams.TransformScaleMethod = ESpawnActorScaleMethod::OverrideRootScale;
 	SpawnParams.Owner = GetOwner();
-	SpawnParams.Instigator = PawnOwner;
+	SpawnParams.Instigator = Cast<APawn>(GetOwner());
 
 	AShooterProjectile* Projectile = GetWorld()->SpawnActor<AShooterProjectile>(ProjectileClass, ProjectileTransform, SpawnParams);
 
-	// set the noise tag on the projectile
-	if (Projectile)
+	if (!Projectile)
 	{
-		Projectile->SetNoiseTag(NoiseOwnerTag);
+		return;
 	}
 
-	// play the firing montage
-	WeaponOwner->PlayFiringMontage(FiringMontage);
-
-	// add recoil
-	WeaponOwner->AddWeaponRecoil(FiringRecoil);
+	Projectile->SetNoiseTag(NoiseOwnerTag);
+	MakeNoise(ShotLoudness, SpawnParams.Instigator, GetActorLocation(), ShotNoiseRange, NoiseOwnerTag);
 
 	// consume bullets
 	--CurrentBullets;
@@ -197,17 +240,35 @@ void AShooterWeapon::FireProjectile(const FVector& TargetLocation)
 		CurrentBullets = MagazineSize;
 	}
 
-	// update the weapon HUD
-	WeaponOwner->UpdateWeaponHUD(CurrentBullets, MagazineSize);
+	OnRep_CurrentBullets();
+	MulticastPlayShotEffects();
+}
+
+void AShooterWeapon::MulticastPlayShotEffects_Implementation()
+{
+	if (!IsNetMode(NM_DedicatedServer))
+	{
+		if (IShooterWeaponHolder* Holder = Cast<IShooterWeaponHolder>(GetOwner()))
+		{
+			Holder->PlayFiringMontage(FiringMontage);
+			Holder->AddWeaponRecoil(FiringRecoil);
+		}
+	}
 }
 
 FTransform AShooterWeapon::CalculateProjectileSpawnTransform(const FVector& TargetLocation) const
 {
-	// find the muzzle location
-	const FVector MuzzleLoc = FirstPersonMesh->GetSocketLocation(MuzzleSocketName);
-
-	// calculate the spawn location ahead of the muzzle
-	const FVector SpawnLoc = MuzzleLoc + ((TargetLocation - MuzzleLoc).GetSafeNormal() * MuzzleOffset);
+	// 联机弹道使用服务器的眼睛位置，和瞄准射线共用起点。
+	FVector SpawnLoc;
+	if (IsNetMode(NM_Standalone))
+	{
+		const FVector MuzzleLoc = FirstPersonMesh->GetSocketLocation(MuzzleSocketName);
+		SpawnLoc = MuzzleLoc + (TargetLocation - MuzzleLoc).GetSafeNormal() * MuzzleOffset;
+	}
+	else
+	{
+		SpawnLoc = CastChecked<APawn>(GetOwner())->GetPawnViewLocation();
+	}
 
 	// find the aim rotation vector while applying some variance to the target 
 	const FRotator AimRot = UKismetMathLibrary::FindLookAtRotation(SpawnLoc, TargetLocation + (UKismetMathLibrary::RandomUnitVector() * AimVariance));

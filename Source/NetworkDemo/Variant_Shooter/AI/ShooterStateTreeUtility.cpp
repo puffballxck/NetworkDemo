@@ -2,6 +2,7 @@
 
 
 #include "Variant_Shooter/AI/ShooterStateTreeUtility.h"
+#include "Combat/ShooterCombat.h"
 #include "StateTreeExecutionContext.h"
 #include "ShooterNPC.h"
 #include "Camera/CameraComponent.h"
@@ -196,14 +197,26 @@ EStateTreeRunStatus FStateTreeSenseEnemiesTask::EnterState(FStateTreeExecutionCo
 			const FStateTreeStrongExecutionContext StrongContext = WeakContext.MakeStrongExecutionContext();
 			if (FInstanceDataType* LambdaInstanceData = StrongContext.GetInstanceDataPtr<FInstanceDataType>())
 			{
-				// have we sensed the enemy directly?
-				if (SensedActor->ActorHasTag(LambdaInstanceData->SenseTag))
+				if (!IsValid(SensedActor))
+				{
+					return;
+				}
+
+				// 直接感知角色时看阵营，弹道噪声则追溯到发出噪声的角色。
+				const bool bSensedCombatant = ShooterCombat::GetRole(SensedActor) != EShooterCombatRole::None;
+				AActor* Target = bSensedCombatant ? SensedActor : SensedActor->GetInstigator();
+				if (!ShooterCombat::AreHostile(LambdaInstanceData->Character, Target))
+				{
+					return;
+				}
+
+				if (bSensedCombatant)
 				{
 					// set the controller's target
-					LambdaInstanceData->Controller->SetCurrentTarget(SensedActor);
+					LambdaInstanceData->Controller->SetCurrentTarget(Target);
 
 					// set the task output
-					LambdaInstanceData->TargetActor = SensedActor;
+					LambdaInstanceData->TargetActor = Target;
 
 					// broadcast the see enemy delegate
 					StrongContext.BroadcastDelegate(LambdaInstanceData->OnSeeEnemyDelegate);
@@ -226,12 +239,12 @@ EStateTreeRunStatus FStateTreeSenseEnemiesTask::EnterState(FStateTreeExecutionCo
 						// run a line trace between the character and the sensed actor
 						FCollisionQueryParams QueryParams;
 						QueryParams.AddIgnoredActor(LambdaInstanceData->Character);
-						QueryParams.AddIgnoredActor(SensedActor);
+						QueryParams.AddIgnoredActor(Target);
 
 						FHitResult OutHit;
 
 						// we have direct line of sight if this trace is unobstructed
-						bDirectLOS = !LambdaInstanceData->Character->GetWorld()->LineTraceSingleByChannel(OutHit, LambdaInstanceData->Character->GetActorLocation(), SensedActor->GetActorLocation(), ECC_Visibility, QueryParams);
+						bDirectLOS = !LambdaInstanceData->Character->GetWorld()->LineTraceSingleByChannel(OutHit, LambdaInstanceData->Character->GetActorLocation(), Target->GetActorLocation(), ECC_Visibility, QueryParams);
 
 					}
 
@@ -239,10 +252,10 @@ EStateTreeRunStatus FStateTreeSenseEnemiesTask::EnterState(FStateTreeExecutionCo
 					if (bDirectLOS)
 					{
 						// set the controller's target
-						LambdaInstanceData->Controller->SetCurrentTarget(SensedActor);
+						LambdaInstanceData->Controller->SetCurrentTarget(Target);
 
 						// set the task output
-						LambdaInstanceData->TargetActor = SensedActor;
+						LambdaInstanceData->TargetActor = Target;
 
 						// broadcast the see enemy delegate
 						StrongContext.BroadcastDelegate(LambdaInstanceData->OnSeeEnemyDelegate);
@@ -293,7 +306,8 @@ EStateTreeRunStatus FStateTreeSenseEnemiesTask::EnterState(FStateTreeExecutionCo
 				bool bForget = false;
 
 				// are we forgetting the current target?
-				if (SensedActor == LambdaInstanceData->TargetActor)
+				if (SensedActor == LambdaInstanceData->TargetActor ||
+					(IsValid(SensedActor) && SensedActor->GetInstigator() == LambdaInstanceData->TargetActor))
 				{
 					bForget = true;
 				}

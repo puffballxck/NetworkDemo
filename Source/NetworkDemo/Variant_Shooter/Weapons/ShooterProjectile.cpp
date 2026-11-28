@@ -2,9 +2,9 @@
 
 
 #include "ShooterProjectile.h"
+#include "Combat/HealthComponent.h"
 #include "Components/SphereComponent.h"
 #include "GameFramework/ProjectileMovementComponent.h"
-#include "GameFramework/Character.h"
 #include "Kismet/GameplayStatics.h"
 #include "GameFramework/DamageType.h"
 #include "GameFramework/Pawn.h"
@@ -22,6 +22,7 @@ AShooterProjectile::AShooterProjectile()
 
 	// 将服务器上的位置、旋转和速度等移动状态同步到客户端
 	SetReplicateMovement(true);
+	InitialLifeSpan = 15.0f;
 
 	// create the collision component and assign it as the root
 	RootComponent = CollisionComponent = CreateDefaultSubobject<USphereComponent>(TEXT("Collision Component"));
@@ -44,10 +45,25 @@ AShooterProjectile::AShooterProjectile()
 
 void AShooterProjectile::BeginPlay()
 {
+	if (HasAuthority())
+	{
+		AActor* Attacker = GetInstigator();
+		if (!Attacker)
+		{
+			Attacker = GetOwner();
+		}
+		DamageSource = ShooterCombat::CaptureSource(Attacker, nullptr, this);
+		CollisionComponent->IgnoreActorWhenMoving(Attacker, true);
+	}
+	else
+	{
+		// 客户端仅接收飞行位置，禁止本地碰撞影响玩家移动。
+		ProjectileMovement->bSimulationEnabled = false;
+		ProjectileMovement->SetComponentTickEnabled(false);
+		CollisionComponent->SetCollisionEnabled(ECollisionEnabled::NoCollision);
+	}
+
 	Super::BeginPlay();
-	
-	// ignore the pawn that shot this projectile
-	CollisionComponent->IgnoreActorWhenMoving(GetInstigator(), true);
 }
 
 void AShooterProjectile::EndPlay(EEndPlayReason::Type EndPlayReason)
@@ -61,20 +77,15 @@ void AShooterProjectile::EndPlay(EEndPlayReason::Type EndPlayReason)
 void AShooterProjectile::NotifyHit(class UPrimitiveComponent* MyComp, AActor* Other, class UPrimitiveComponent* OtherComp, bool bSelfMoved, FVector HitLocation, FVector HitNormal, FVector NormalImpulse, const FHitResult& Hit)
 {
 	// 命中处理只允许服务器权威实例执行，客户端复制副本不重复推进 Gameplay 状态
-	if (!HasAuthority())
-	{
-		return;
-	}
-
-	// ignore if we've already hit something else
-	if (bHit)
+	if (!HasAuthority() || bHit)
 	{
 		return;
 	}
 
 	bHit = true;
 
-	// disable collision on the projectile
+	ProjectileMovement->bSimulationEnabled = false;
+	ProjectileMovement->StopMovementImmediately();
 	CollisionComponent->SetCollisionEnabled(ECollisionEnabled::NoCollision);
 
 	// make AI perception noise
@@ -93,8 +104,7 @@ void AShooterProjectile::NotifyHit(class UPrimitiveComponent* MyComp, AActor* Ot
 
 	}
 
-	// pass control to BP for any extra effects
-	BP_OnProjectileHit(Hit);
+	MulticastProjectileHit(Hit, GetActorLocation());
 
 	// check if we should schedule deferred destruction of the projectile
 	if (DeferredDestructionTime > 0.0f)
@@ -105,6 +115,22 @@ void AShooterProjectile::NotifyHit(class UPrimitiveComponent* MyComp, AActor* Ot
 
 		// destroy the projectile right away
 		Destroy();
+	}
+}
+
+void AShooterProjectile::MulticastProjectileHit_Implementation(const FHitResult& Hit, FVector_NetQuantize ProjectileLocation)
+{
+	if (!HasAuthority())
+	{
+		// 爆炸蓝图使用投射物位置生成特效，先对齐服务器命中点。
+		SetActorLocation(ProjectileLocation);
+	}
+
+	BP_OnProjectileHit(Hit);
+
+	if (!HasAuthority())
+	{
+		CollisionComponent->SetCollisionEnabled(ECollisionEnabled::NoCollision);
 	}
 }
 
@@ -123,10 +149,7 @@ void AShooterProjectile::ExplosionCheck(const FVector& ExplosionCenter)
 
 	FCollisionQueryParams QueryParams;
 	QueryParams.AddIgnoredActor(this);
-	if (!bDamageOwner)
-	{
-		QueryParams.AddIgnoredActor(GetInstigator());
-	}
+	QueryParams.AddIgnoredActor(DamageSource.Attacker.Get());
 
 	GetWorld()->OverlapMultiByObjectType(Overlaps, ExplosionCenter, FQuat::Identity, ObjectParams, OverlapShape, QueryParams);
 
@@ -137,15 +160,16 @@ void AShooterProjectile::ExplosionCheck(const FVector& ExplosionCenter)
 	{
 		// overlaps may return the same actor multiple times per each component overlapped
 		// ensure we only damage each actor once by adding it to a damaged list
-		if (DamagedActors.Find(CurrentOverlap.GetActor()) == INDEX_NONE)
+		AActor* OverlappedActor = CurrentOverlap.GetActor();
+		if (IsValid(OverlappedActor) && !DamagedActors.Contains(OverlappedActor))
 		{
-			DamagedActors.Add(CurrentOverlap.GetActor());
+			DamagedActors.Add(OverlappedActor);
 
 			// apply physics force away from the explosion
-			const FVector& ExplosionDir = CurrentOverlap.GetActor()->GetActorLocation() - GetActorLocation();
+			const FVector ExplosionDir = OverlappedActor->GetActorLocation() - ExplosionCenter;
 
 			// push and/or damage the overlapped actor
-			ProcessHit(CurrentOverlap.GetActor(), CurrentOverlap.GetComponent(), GetActorLocation(), ExplosionDir.GetSafeNormal());
+			ProcessHit(OverlappedActor, CurrentOverlap.GetComponent(), ExplosionCenter, ExplosionDir.GetSafeNormal());
 		}
 			
 	}
@@ -153,19 +177,14 @@ void AShooterProjectile::ExplosionCheck(const FVector& ExplosionCenter)
 
 void AShooterProjectile::ProcessHit(AActor* HitActor, UPrimitiveComponent* HitComp, const FVector& HitLocation, const FVector& HitDirection)
 {
-	// have we hit a character?
-	if (ACharacter* HitCharacter = Cast<ACharacter>(HitActor))
+	// 伤害目标可以是普通 Pawn，只要它接入公共属性组件。
+	if (IsValid(HitActor) && HitActor->FindComponentByClass<UHealthComponent>())
 	{
-		// ignore the owner of this projectile
-		if (HitCharacter != GetOwner() || bDamageOwner)
-		{
-			// apply damage to the character
-			UGameplayStatics::ApplyDamage(HitCharacter, HitDamage, GetInstigator()->GetController(), this, HitDamageType);
-		}
+		UGameplayStatics::ApplyDamage(HitActor, HitDamage, DamageSource.Controller.Get(), this, HitDamageType);
 	}
 
 	// have we hit a physics object?
-	if (HitComp->IsSimulatingPhysics())
+	if (IsValid(HitComp) && HitComp->IsSimulatingPhysics())
 	{
 		// give some physics impulse to the object
 		HitComp->AddImpulseAtLocation(HitDirection * PhysicsForce, HitLocation);

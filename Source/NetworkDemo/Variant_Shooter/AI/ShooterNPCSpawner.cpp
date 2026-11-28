@@ -8,8 +8,6 @@
 #include "Components/ArrowComponent.h"
 #include "TimerManager.h"
 #include "ShooterNPC.h"
-#include "Kismet/GameplayStatics.h"
-#include "ShooterGameMode.h"
 
 // Sets default values
 AShooterNPCSpawner::AShooterNPCSpawner()
@@ -35,13 +33,10 @@ void AShooterNPCSpawner::BeginPlay()
 {
 	Super::BeginPlay();
 	
-	// ignore if enemies are disabled at the GameMode level
-	if (AShooterGameMode* GM = Cast<AShooterGameMode>(UGameplayStatics::GetGameMode(GetWorld())))
+	// 原模板 NPC 仍由单机地图使用，联机对局只生成玩家。
+	if (!IsNetMode(NM_Standalone))
 	{
-		if (!GM->ShouldSpawnEnemyNPCs())
-		{
-			return;
-		}
+		return;
 	}
 
 	// ensure we don't spawn NPCs if our initial spawn count is zero

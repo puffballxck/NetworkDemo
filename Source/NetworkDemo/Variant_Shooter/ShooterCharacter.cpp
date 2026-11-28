@@ -2,49 +2,27 @@
 
 
 #include "ShooterCharacter.h"
+#include "Combat/HealthComponent.h"
 #include "ShooterWeapon.h"
+#include "Animation/AnimInstance.h"
+#include "Camera/CameraComponent.h"
 #include "EnhancedInputComponent.h"
 #include "Components/InputComponent.h"
 #include "Components/PawnNoiseEmitterComponent.h"
 #include "GameFramework/CharacterMovementComponent.h"
+#include "GameFramework/Controller.h"
 #include "Components/SkeletalMeshComponent.h"
 #include "Components/CapsuleComponent.h"
 #include "Engine/World.h"
-#include "Camera/CameraComponent.h"
 #include "Net/UnrealNetwork.h"
 #include "TimerManager.h"
 #include "ShooterGameMode.h"
-#include "NetworkDemo.h"
-
-namespace
-{
-	/** 返回便于区分 Listen Server/Client 的网络模式文本 */
-	const TCHAR* GetNetModeLabel(const UObject* Object)
-	{
-		const UWorld* World = Object ? Object->GetWorld() : nullptr;
-		if (!World)
-		{
-			return TEXT("Unknown");
-		}
-
-		switch (World->GetNetMode())
-		{
-		case NM_Standalone:
-			return TEXT("Standalone");
-		case NM_DedicatedServer:
-			return TEXT("DedicatedServer");
-		case NM_ListenServer:
-			return TEXT("ListenServer");
-		case NM_Client:
-			return TEXT("Client");
-		default:
-			return TEXT("Unknown");
-		}
-	}
-}
 
 AShooterCharacter::AShooterCharacter()
 {
+	HealthComponent = CreateDefaultSubobject<UHealthComponent>(TEXT("HealthComponent"));
+	HealthComponent->DefaultMaxHealth = 500.0f;
+
 	// create the noise emitter component
 	PawnNoiseEmitter = CreateDefaultSubobject<UPawnNoiseEmitterComponent>(TEXT("Pawn Noise Emitter"));
 
@@ -56,22 +34,13 @@ void AShooterCharacter::GetLifetimeReplicatedProps(TArray<FLifetimeProperty>& Ou
 {
 	Super::GetLifetimeReplicatedProps(OutLifetimeProps);
 
-	// 将服务器权威生命值复制到所有客户端实例
-	DOREPLIFETIME(AShooterCharacter, CurrentHP);
+	DOREPLIFETIME(AShooterCharacter, CurrentWeapon);
 }
 
-void AShooterCharacter::BeginPlay()
+void AShooterCharacter::PostInitializeComponents()
 {
-	Super::BeginPlay();
-
-	// 生命值由服务器初始化，客户端等待复制值，避免客户端覆盖服务器权威状态
-	if (HasAuthority())
-	{
-		CurrentHP = MaxHP;
-	}
-
-	// 本地绑定可能晚于 BeginPlay，因此控制器绑定时还会主动读取当前生命值
-	OnDamaged.Broadcast(GetHealthPercent());
+	Super::PostInitializeComponents();
+	HealthComponent->OnDeath.AddUniqueDynamic(this, &AShooterCharacter::HandleDeath);
 }
 
 void AShooterCharacter::EndPlay(EEndPlayReason::Type EndPlayReason)
@@ -82,12 +51,14 @@ void AShooterCharacter::EndPlay(EEndPlayReason::Type EndPlayReason)
 	GetWorld()->GetTimerManager().ClearTimer(RespawnTimer);
 }
 
-void AShooterCharacter::OnRep_CurrentHP()
+void AShooterCharacter::UnPossessed()
 {
-	// 仅同步客户端 HUD，不在属性复制回调中触发死亡逻辑
-	UE_LOG(LogNetworkDemo, Log, TEXT("[NetHUD] OnRep_CurrentHP NetMode=%s Character=%s CurrentHP=%.2f"),
-		GetNetModeLabel(this), *GetNameSafe(this), CurrentHP);
-	OnDamaged.Broadcast(GetHealthPercent());
+	if (HasAuthority() && IsValid(CurrentWeapon))
+	{
+		CurrentWeapon->StopFiring();
+	}
+
+	Super::UnPossessed();
 }
 
 void AShooterCharacter::SetupPlayerInputComponent(UInputComponent* PlayerInputComponent)
@@ -101,40 +72,17 @@ void AShooterCharacter::SetupPlayerInputComponent(UInputComponent* PlayerInputCo
 		// Firing
 		EnhancedInputComponent->BindAction(FireAction, ETriggerEvent::Started, this, &AShooterCharacter::DoStartFiring);
 		EnhancedInputComponent->BindAction(FireAction, ETriggerEvent::Completed, this, &AShooterCharacter::DoStopFiring);
+		EnhancedInputComponent->BindAction(FireAction, ETriggerEvent::Canceled, this, &AShooterCharacter::DoStopFiring);
 
 		// Switch weapon
-		EnhancedInputComponent->BindAction(SwitchWeaponAction, ETriggerEvent::Triggered, this, &AShooterCharacter::DoSwitchWeapon);
+		EnhancedInputComponent->BindAction(SwitchWeaponAction, ETriggerEvent::Started, this, &AShooterCharacter::DoSwitchWeapon);
 	}
 
 }
 
 float AShooterCharacter::TakeDamage(float Damage, struct FDamageEvent const& DamageEvent, AController* EventInstigator, AActor* DamageCauser)
 {
-	// 伤害只能由服务器权威实例处理，客户端副本不直接修改生命值
-	if (!HasAuthority())
-	{
-		return 0.0f;
-	}
-
-	// ignore if already dead
-	if (CurrentHP <= 0.0f)
-	{
-		return 0.0f;
-	}
-
-	// Reduce HP
-	CurrentHP -= Damage;
-
-	// Have we depleted HP?
-	if (CurrentHP <= 0.0f)
-	{
-		Die();
-	}
-
-	// 服务器直接广播，保证 Listen Server 本地 HUD 不依赖客户端 OnRep
-	OnDamaged.Broadcast(GetHealthPercent());
-
-	return Damage;
+	return ShooterCombat::ApplyDamage(*HealthComponent, Damage, EventInstigator, DamageCauser).AppliedDamage;
 }
 
 void AShooterCharacter::DoAim(float Yaw, float Pitch)
@@ -175,18 +123,7 @@ void AShooterCharacter::DoJumpEnd()
 
 void AShooterCharacter::DoStartFiring()
 {
-	// 没有可用武器或角色已经死亡时，不处理开火输入
-	if (!IsValid(CurrentWeapon) || IsDead())
-	{
-		return;
-	}
-
-	// 服务器权威实例可以直接驱动武器，客户端则必须通过 RPC 请求服务器处理
-	if (HasAuthority())
-	{
-		CurrentWeapon->StartFiring();
-	}
-	else
+	if (IsLocallyControlled() && !IsDead())
 	{
 		ServerStartFiring();
 	}
@@ -194,18 +131,7 @@ void AShooterCharacter::DoStartFiring()
 
 void AShooterCharacter::DoStopFiring()
 {
-	// 没有可用武器时无需发送停止请求
-	if (!IsValid(CurrentWeapon))
-	{
-		return;
-	}
-
-	// 与开始开火保持同一条权威路径
-	if (HasAuthority())
-	{
-		CurrentWeapon->StopFiring();
-	}
-	else
+	if (IsLocallyControlled())
 	{
 		ServerStopFiring();
 	}
@@ -213,72 +139,79 @@ void AShooterCharacter::DoStopFiring()
 
 void AShooterCharacter::ServerStartFiring_Implementation()
 {
-	// RPC 到达服务器后再次校验状态，不能直接信任客户端请求
-	if (!IsValid(CurrentWeapon) || IsDead())
+	if (GetController() && !IsDead() && IsValid(CurrentWeapon))
 	{
-		return;
+		CurrentWeapon->StartFiring();
 	}
-
-	CurrentWeapon->StartFiring();
 }
 
 void AShooterCharacter::ServerStopFiring_Implementation()
 {
-	// 服务器确认武器仍然有效后再停止开火
-	if (!IsValid(CurrentWeapon))
+	if (IsValid(CurrentWeapon))
 	{
-		return;
+		CurrentWeapon->StopFiring();
 	}
-
-	CurrentWeapon->StopFiring();
 }
 
 void AShooterCharacter::DoSwitchWeapon()
 {
-	// ensure we have at least two weapons two switch between
-	if (OwnedWeapons.Num() > 1 && !IsDead())
+	if (IsLocallyControlled() && !IsDead())
 	{
-		// deactivate the old weapon
-		CurrentWeapon->DeactivateWeapon();
-
-		// find the index of the current weapon in the owned list
-		int32 WeaponIndex = OwnedWeapons.Find(CurrentWeapon);
-
-		// is this the last weapon?
-		if (WeaponIndex == OwnedWeapons.Num() - 1)
-		{
-			// loop back to the beginning of the array
-			WeaponIndex = 0;
-		}
-		else {
-			// select the next weapon index
-			++WeaponIndex;
-		}
-
-		// set the new weapon as current
-		CurrentWeapon = OwnedWeapons[WeaponIndex];
-
-		// activate the new weapon
-		CurrentWeapon->ActivateWeapon(PlayerTag);
+		ServerSwitchWeapon();
 	}
+}
+
+void AShooterCharacter::ServerSwitchWeapon_Implementation()
+{
+	if (!GetController() || IsDead())
+	{
+		return;
+	}
+
+	OwnedWeapons.RemoveAll([](const TObjectPtr<AShooterWeapon>& Weapon) { return !IsValid(Weapon); });
+	if (OwnedWeapons.Num() > 1)
+	{
+		const int32 NextIndex = (OwnedWeapons.Find(CurrentWeapon) + 1) % OwnedWeapons.Num();
+		EquipWeapon(OwnedWeapons[NextIndex]);
+	}
+}
+
+void AShooterCharacter::EquipWeapon(AShooterWeapon* Weapon)
+{
+	if (IsValid(CurrentWeapon))
+	{
+		CurrentWeapon->DeactivateWeapon();
+	}
+
+	CurrentWeapon = Weapon;
+	CurrentWeapon->ActivateWeapon(PlayerTag);
 }
 
 void AShooterCharacter::AttachWeaponMeshes(AShooterWeapon* Weapon)
 {
 	const FAttachmentTransformRules AttachmentRule(EAttachmentRule::SnapToTarget, false);
 
-	// attach the weapon actor
-	Weapon->AttachToActor(this, AttachmentRule);
+	// 根组件由服务器复制；两个武器网格在各端挂到各自的角色插槽。
+	if (HasAuthority())
+	{
+		Weapon->AttachToActor(this, AttachmentRule);
+	}
 
 	// attach the weapon meshes
 	Weapon->GetFirstPersonMesh()->AttachToComponent(GetFirstPersonMesh(), AttachmentRule, FirstPersonWeaponSocket);
-	Weapon->GetThirdPersonMesh()->AttachToComponent(GetMesh(), AttachmentRule, FirstPersonWeaponSocket);
+	Weapon->GetThirdPersonMesh()->AttachToComponent(GetMesh(), AttachmentRule, ThirdPersonWeaponSocket);
 	
 }
 
 void AShooterCharacter::PlayFiringMontage(UAnimMontage* Montage)
 {
-	// stub
+	if (IsLocallyControlled() && Montage)
+	{
+		if (UAnimInstance* AnimInstance = GetFirstPersonMesh()->GetAnimInstance())
+		{
+			AnimInstance->Montage_Play(Montage);
+		}
+	}
 }
 
 void AShooterCharacter::AddWeaponRecoil(float Recoil)
@@ -287,70 +220,84 @@ void AShooterCharacter::AddWeaponRecoil(float Recoil)
 	AddControllerPitchInput(Recoil);
 }
 
-void AShooterCharacter::UpdateWeaponHUD(int32 CurrentAmmo, int32 MagazineSize)
+void AShooterCharacter::OnWeaponAmmoChanged(AShooterWeapon* Weapon)
 {
-	OnBulletCountUpdated.Broadcast(MagazineSize, CurrentAmmo);
+	if (Weapon == CurrentWeapon)
+	{
+		RefreshWeaponHUD();
+	}
 }
 
 FVector AShooterCharacter::GetWeaponTargetLocation()
 {
-	// trace ahead from the camera viewpoint
-	FHitResult OutHit;
-
-	const FVector Start = GetFirstPersonCameraComponent()->GetComponentLocation();
-	const FVector End = Start + (GetFirstPersonCameraComponent()->GetForwardVector() * MaxAimDistance);
+	// 使用服务器已有的眼睛位置和控制旋转，适用于无渲染的 Dedicated Server。
+	const bool bStandalone = IsNetMode(NM_Standalone);
+	const FVector Start = bStandalone ? GetFirstPersonCameraComponent()->GetComponentLocation() : GetPawnViewLocation();
+	const FVector AimDirection = bStandalone ? GetFirstPersonCameraComponent()->GetForwardVector() : GetControlRotation().Vector();
+	const FVector End = Start + AimDirection * MaxAimDistance;
 
 	FCollisionQueryParams QueryParams;
 	QueryParams.AddIgnoredActor(this);
 
+	FHitResult OutHit;
 	GetWorld()->LineTraceSingleByChannel(OutHit, Start, End, ECC_Visibility, QueryParams);
 
-	// return either the impact point or the trace end
-	return OutHit.bBlockingHit ? OutHit.ImpactPoint : OutHit.TraceEnd;
+	return OutHit.bBlockingHit ? OutHit.ImpactPoint : End;
 }
 
-void AShooterCharacter::AddWeaponClass(const TSubclassOf<AShooterWeapon>& WeaponClass)
+bool AShooterCharacter::AddWeaponClass(const TSubclassOf<AShooterWeapon>& WeaponClass)
 {
-	// do we already own this weapon?
-	AShooterWeapon* OwnedWeapon = FindWeaponOfType(WeaponClass);
-
-	if (!OwnedWeapon)
+	if (!HasAuthority() || IsDead() || !WeaponClass || FindWeaponOfType(WeaponClass))
 	{
-		// spawn the new weapon
-		FActorSpawnParameters SpawnParams;
-		SpawnParams.Owner = this;
-		SpawnParams.Instigator = this;
-		SpawnParams.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
-		SpawnParams.TransformScaleMethod = ESpawnActorScaleMethod::MultiplyWithRoot;
-
-		AShooterWeapon* AddedWeapon = GetWorld()->SpawnActor<AShooterWeapon>(WeaponClass, GetActorTransform(), SpawnParams);
-
-		if (AddedWeapon)
-		{
-			// add the weapon to the owned list
-			OwnedWeapons.Add(AddedWeapon);
-
-			// if we have an existing weapon, deactivate it
-			if (CurrentWeapon)
-			{
-				CurrentWeapon->DeactivateWeapon();
-			}
-
-			// switch to the new weapon
-			CurrentWeapon = AddedWeapon;
-			CurrentWeapon->ActivateWeapon(PlayerTag);
-		}
+		return false;
 	}
+
+	FActorSpawnParameters SpawnParams;
+	SpawnParams.Owner = this;
+	SpawnParams.Instigator = this;
+	SpawnParams.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
+	SpawnParams.TransformScaleMethod = ESpawnActorScaleMethod::MultiplyWithRoot;
+
+	AShooterWeapon* AddedWeapon = GetWorld()->SpawnActor<AShooterWeapon>(WeaponClass, GetActorTransform(), SpawnParams);
+	if (!IsValid(AddedWeapon))
+	{
+		return false;
+	}
+
+	OwnedWeapons.Add(AddedWeapon);
+	EquipWeapon(AddedWeapon);
+	return true;
 }
 
 void AShooterCharacter::OnWeaponActivated(AShooterWeapon* Weapon)
 {
-	// update the bullet counter
-	OnBulletCountUpdated.Broadcast(Weapon->GetMagazineSize(), Weapon->GetBulletCount());
+	OnRep_CurrentWeapon();
+}
 
-	// set the character mesh AnimInstances
-	GetFirstPersonMesh()->SetAnimInstanceClass(Weapon->GetFirstPersonAnimInstanceClass());
-	GetMesh()->SetAnimInstanceClass(Weapon->GetThirdPersonAnimInstanceClass());
+void AShooterCharacter::OnRep_CurrentWeapon()
+{
+	if (IsValid(CurrentWeapon) && !IsDead())
+	{
+		GetFirstPersonMesh()->SetAnimInstanceClass(CurrentWeapon->GetFirstPersonAnimInstanceClass());
+		GetMesh()->SetAnimInstanceClass(CurrentWeapon->GetThirdPersonAnimInstanceClass());
+	}
+
+	RefreshWeaponHUD();
+}
+
+void AShooterCharacter::RefreshWeaponHUD()
+{
+	int32 MagazineSize;
+	int32 Bullets;
+	GetWeaponAmmo(MagazineSize, Bullets);
+	OnBulletCountUpdated.Broadcast(MagazineSize, Bullets);
+}
+
+void AShooterCharacter::GetWeaponAmmo(int32& OutMagazineSize, int32& OutBullets) const
+{
+	const bool bHasWeapon = !IsDead() && IsValid(CurrentWeapon);
+	OutMagazineSize = bHasWeapon ? CurrentWeapon->GetMagazineSize() : 0;
+	OutBullets = bHasWeapon ? CurrentWeapon->GetBulletCount() : 0;
 }
 
 void AShooterCharacter::OnWeaponDeactivated(AShooterWeapon* Weapon)
@@ -368,7 +315,7 @@ AShooterWeapon* AShooterCharacter::FindWeaponOfType(TSubclassOf<AShooterWeapon> 
 	// check each owned weapon
 	for (AShooterWeapon* Weapon : OwnedWeapons)
 	{
-		if (Weapon->IsA(WeaponClass))
+		if (IsValid(Weapon) && Weapon->IsA(WeaponClass))
 		{
 			return Weapon;
 		}
@@ -379,62 +326,52 @@ AShooterWeapon* AShooterCharacter::FindWeaponOfType(TSubclassOf<AShooterWeapon> 
 
 }
 
-void AShooterCharacter::Die()
+void AShooterCharacter::HandleDeath()
 {
-	// deactivate the weapon
-	if (IsValid(CurrentWeapon))
+	if (HasAuthority())
 	{
-		CurrentWeapon->DeactivateWeapon();
+		if (IsValid(CurrentWeapon))
+		{
+			CurrentWeapon->DeactivateWeapon();
+		}
+		CurrentWeapon = nullptr;
+
+		if (AShooterGameMode* GameMode = GetWorld()->GetAuthGameMode<AShooterGameMode>())
+		{
+			GameMode->RecordStandaloneDeath(EShooterCombatRole::Player);
+		}
+
+		// 延迟为零时也等伤害调用结束，再销毁当前 Pawn。
+		if (RespawnTime > 0.0f)
+		{
+			GetWorldTimerManager().SetTimer(RespawnTimer, this, &AShooterCharacter::OnRespawn, RespawnTime);
+		}
+		else
+		{
+			RespawnTimer = GetWorldTimerManager().SetTimerForNextTick(this, &AShooterCharacter::OnRespawn);
+		}
 	}
 
-	// increment the team score
-	if (AShooterGameMode* GM = Cast<AShooterGameMode>(GetWorld()->GetAuthGameMode()))
-	{
-		GM->IncrementTeamScore(TeamByte);
-	}
-
-	// grant the death tag to the character
-	Tags.Add(DeathTag);
-		
-	// stop character movement
+	Tags.AddUnique(DeathTag);
 	GetCharacterMovement()->StopMovementImmediately();
 	GetCharacterMovement()->DisableMovement();
-
-	// disable collision
 	GetCapsuleComponent()->SetCollisionEnabled(ECollisionEnabled::NoCollision);
 
-	// disable controls
-	DisableInput(nullptr);
-
-	// reset the bullet counter UI
-	OnBulletCountUpdated.Broadcast(0, 0);
-
-	// call the BP handler
+	RefreshWeaponHUD();
 	BP_OnDeath();
-
-	// schedule character respawn
-	GetWorld()->GetTimerManager().SetTimer(RespawnTimer, this, &AShooterCharacter::OnRespawn, RespawnTime, false);
 }
 
 void AShooterCharacter::OnRespawn()
 {
-	// destroy the character to force the PC to respawn
-	Destroy();
+	AController* RespawningController = GetController();
+	AGameModeBase* GameMode = GetWorld()->GetAuthGameMode();
+	if (Destroy() && IsValid(GameMode) && IsValid(RespawningController))
+	{
+		GameMode->RestartPlayer(RespawningController);
+	}
 }
 
 bool AShooterCharacter::IsDead() const
 {
-	// the character is dead if their current HP drops to zero
-	return CurrentHP <= 0.0f;
-}
-
-float AShooterCharacter::GetHealthPercent() const
-{
-	// 防止配置了非正 MaxHP 时出现除零，并将生命条输入限制在合法范围
-	return MaxHP > 0.0f ? FMath::Clamp(CurrentHP / MaxHP, 0.0f, 1.0f) : 0.0f;
-}
-
-void AShooterCharacter::SetTeam(uint8 Team)
-{
-	TeamByte = Team;
+	return HealthComponent->IsDead();
 }

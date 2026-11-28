@@ -25,8 +25,6 @@ public class NetworkDemo : ModuleRules
 
 		PublicIncludePaths.AddRange(new string[] {
 			"NetworkDemo",
-			"NetworkDemo/Variant_Horror",
-			"NetworkDemo/Variant_Horror/UI",
 			"NetworkDemo/Variant_Shooter",
 			"NetworkDemo/Variant_Shooter/AI",
 			"NetworkDemo/Variant_Shooter/UI",

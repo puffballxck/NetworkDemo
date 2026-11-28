@@ -3,12 +3,12 @@
 #pragma once
 
 #include "CoreMinimal.h"
+#include "Combat/ShooterCombat.h"
 #include "GameFramework/Actor.h"
 #include "ShooterProjectile.generated.h"
 
 class USphereComponent;
 class UProjectileMovementComponent;
-class ACharacter;
 class UPrimitiveComponent;
 
 /**
@@ -53,10 +53,6 @@ protected:
 	UPROPERTY(EditAnywhere, Category="Projectile|Hit")
 	TSubclassOf<UDamageType> HitDamageType;
 
-	/** If true, the projectile can damage the character that shot it */
-	UPROPERTY(EditAnywhere, Category="Projectile|Hit")
-	bool bDamageOwner = false;
-
 	/** If true, the projectile will explode and apply radial damage to all actors in range */
 	UPROPERTY(EditAnywhere, Category="Projectile|Explosion")
 	bool bExplodeOnHit = false;
@@ -67,6 +63,9 @@ protected:
 
 	/** If true, this projectile has already hit another surface */
 	bool bHit = false;
+
+	/** 发射时保存攻击方身份，命中时交给统一伤害结算。 */
+	FShooterDamageSource DamageSource;
 
 	/** How long to wait after a hit before destroying this projectile */
 	UPROPERTY(EditAnywhere, Category="Projectile|Destruction", meta = (ClampMin = 0, ClampMax = 10, Units = "s"))
@@ -103,6 +102,10 @@ protected:
 	UFUNCTION(BlueprintImplementableEvent, Category="Projectile", meta = (DisplayName = "On Projectile Hit"))
 	void BP_OnProjectileHit(const FHitResult& Hit);
 
+	/** 在相关客户端播放原有蓝图的命中表现。 */
+	UFUNCTION(NetMulticast, Unreliable)
+	void MulticastProjectileHit(const FHitResult& Hit, FVector_NetQuantize ProjectileLocation);
+
 	/** Called from the destruction timer to destroy this projectile */
 	void OnDeferredDestruction();
 
@@ -110,5 +113,7 @@ public:
 
 	/** Sets the noise tag to use when generating AI perception noise on impact */
 	void SetNoiseTag(const FName& Tag);
+
+	const FShooterDamageSource& GetDamageSource() const { return DamageSource; }
 
 };

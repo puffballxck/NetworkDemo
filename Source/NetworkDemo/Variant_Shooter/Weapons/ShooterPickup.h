@@ -61,6 +61,12 @@ protected:
 	/** Timer to respawn the pickup */
 	FTimerHandle RespawnTimer;
 
+	UPROPERTY(ReplicatedUsing=OnRep_Availability)
+	bool bAvailable = true;
+
+	UFUNCTION()
+	void OnRep_Availability();
+
 public:	
 	
 	/** Constructor */
@@ -77,6 +83,8 @@ protected:
 	/** Gameplay cleanup */
 	virtual void EndPlay(const EEndPlayReason::Type EndPlayReason) override;
 
+	virtual void GetLifetimeReplicatedProps(TArray<FLifetimeProperty>& OutLifetimeProps) const override;
+
 	/** Handles collision overlap */
 	UFUNCTION()
 	virtual void OnOverlap(UPrimitiveComponent* OverlappedComponent, AActor* OtherActor, UPrimitiveComponent* OtherComp, int32 OtherBodyIndex, bool bFromSweep, const FHitResult& SweepResult);
@@ -86,11 +94,11 @@ protected:
 	/** Called when it's time to respawn this pickup */
 	void RespawnPickup();
 
-	/** Passes control to Blueprint to animate the pickup respawn. Should end by calling FinishRespawn */
+	/** Plays the pickup's respawn animation on each instance. */
 	UFUNCTION(BlueprintImplementableEvent, Category="Pickup", meta = (DisplayName = "OnRespawn"))
 	void BP_OnRespawn();
 
-	/** Enables this pickup after respawning */
-	UFUNCTION(BlueprintCallable, Category="Pickup")
+	/** 保留原蓝图的动画结束入口，只有服务器能启用拾取。 */
+	UFUNCTION(BlueprintCallable, BlueprintAuthorityOnly, Category="Pickup")
 	void FinishRespawn();
 };

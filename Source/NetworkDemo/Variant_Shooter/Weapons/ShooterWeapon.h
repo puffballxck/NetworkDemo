@@ -35,9 +35,6 @@ class NETWORKDEMO_API AShooterWeapon : public AActor
 
 protected:
 
-	/** Cast pointer to the weapon owner */
-	IShooterWeaponHolder* WeaponOwner;
-
 	/** Type of projectiles this weapon will shoot */
 	UPROPERTY(EditAnywhere, Category="Ammo")
 	TSubclassOf<AShooterProjectile> ProjectileClass;
@@ -47,7 +44,11 @@ protected:
 	int32 MagazineSize = 10;
 
 	/** Number of bullets in the current magazine */
+	UPROPERTY(ReplicatedUsing=OnRep_CurrentBullets)
 	int32 CurrentBullets = 0;
+
+	UFUNCTION()
+	void OnRep_CurrentBullets();
 	
 	/** Animation montage to play when firing this weapon */
 	UPROPERTY(EditAnywhere, Category="Animation")
@@ -85,17 +86,14 @@ protected:
 	UPROPERTY(EditAnywhere, Category="Refire", meta = (ClampMin = 0, ClampMax = 5, Units = "s"))
 	float RefireRate = 0.5f;
 
-	/** Game time of last shot fired, used to enforce refire rate on semi auto */
-	float TimeOfLastShot = 0.0f;
+	/** 服务器允许下一发开火的时间。 */
+	double NextShotTime = 0.0;
 
 	/** If true, the weapon is currently firing */
 	bool bIsFiring = false;
 
 	/** Timer to handle full auto refiring */
 	FTimerHandle RefireTimer;
-
-	/** Cast pawn pointer to the owner for AI perception system interactions */
-	TObjectPtr<APawn> PawnOwner;
 
 	/** Loudness of the shot for AI perception system interactions */
 	UPROPERTY(EditAnywhere, Category="Perception", meta = (ClampMin = 0, ClampMax = 100))
@@ -122,7 +120,11 @@ protected:
 	/** Gameplay Cleanup */
 	virtual void EndPlay(EEndPlayReason::Type EndPlayReason) override;
 
-protected:
+	virtual void GetLifetimeReplicatedProps(TArray<FLifetimeProperty>& OutLifetimeProps) const override;
+	virtual void OnRep_Owner() override;
+
+	/** 在 Owner 可用后，挂接本机的武器网格。 */
+	void AttachToWeaponHolder();
 
 	/** Called when the weapon's owner is destroyed */
 	UFUNCTION()
@@ -152,6 +154,10 @@ protected:
 
 	/** Fire a projectile towards the target location */
 	virtual void FireProjectile(const FVector& TargetLocation);
+
+	/** 将开火动画和本地后坐力同步给相关客户端。 */
+	UFUNCTION(NetMulticast, Unreliable)
+	void MulticastPlayShotEffects();
 
 	/** Calculates the spawn transform for projectiles shot by this weapon */
 	FTransform CalculateProjectileSpawnTransform(const FVector& TargetLocation) const;

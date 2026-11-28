@@ -3,6 +3,7 @@
 #pragma once
 
 #include "CoreMinimal.h"
+#include "Combat/ShooterCombat.h"
 #include "NetworkDemoCharacter.h"
 #include "ShooterWeaponHolder.h"
 #include "ShooterNPC.generated.h"
@@ -17,17 +18,18 @@ class AShooterWeapon;
  *  Holds and manages a weapon
  */
 UCLASS(abstract)
-class NETWORKDEMO_API AShooterNPC : public ANetworkDemoCharacter, public IShooterWeaponHolder
+class NETWORKDEMO_API AShooterNPC : public ANetworkDemoCharacter, public IShooterWeaponHolder, public IShooterCombatant
 {
 	GENERATED_BODY()
 
-public:
-
-	/** Current HP for this character. It dies if it reaches zero through damage */
-	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category="Damage")
-	float CurrentHP = 100.0f;
-
 protected:
+
+	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category="Components")
+	TObjectPtr<UHealthComponent> HealthComponent;
+
+	/** 现有 ST_Shooter 的血量绑定，实际血量由组件维护。 */
+	UPROPERTY(VisibleInstanceOnly, BlueprintReadOnly, Category="Damage")
+	float CurrentHP = 100.0f;
 
 	/** Name of the collision profile to use during ragdoll death */
 	UPROPERTY(EditAnywhere, Category="Damage")
@@ -37,12 +39,8 @@ protected:
 	UPROPERTY(EditAnywhere, Category="Damage")
 	float DeferredDestructionTime = 5.0f;
 
-	/** Team byte for this character */
-	UPROPERTY(EditAnywhere, Category="Team")
-	uint8 TeamByte = 1;
-
 	/** Actor tag to grant this character when it dies */
-	UPROPERTY(EditAnywhere, Category="Team")
+	UPROPERTY(EditAnywhere, Category="Tags")
 	FName DeathTag = FName("Dead");
 
 	/** Pointer to the equipped weapon */
@@ -82,18 +80,19 @@ protected:
 	/** If true, this character is currently shooting its weapon */
 	bool bIsShooting = false;
 
-	/** If true, this character has already died */
-	bool bIsDead = false;
-
 	/** Deferred destruction on death timer */
 	FTimerHandle DeathTimer;
 
 public:
 
+	AShooterNPC();
+
 	/** Delegate called when this NPC dies */
 	FPawnDeathDelegate OnPawnDeath;
 
 protected:
+
+	virtual void PostInitializeComponents() override;
 
 	/** Gameplay initialization */
 	virtual void BeginPlay() override;
@@ -103,8 +102,9 @@ protected:
 
 public:
 
-	/** Handle incoming damage */
+	/** 将 UE 的伤害入口转交给公共结算。 */
 	virtual float TakeDamage(float Damage, struct FDamageEvent const& DamageEvent, AController* EventInstigator, AActor* DamageCauser) override;
+	virtual EShooterCombatRole GetCombatRole_Implementation() const override { return EShooterCombatRole::Enemy; }
 
 public:
 
@@ -120,13 +120,13 @@ public:
 	virtual void AddWeaponRecoil(float Recoil) override;
 
 	/** Updates the weapon's HUD with the current ammo count */
-	virtual void UpdateWeaponHUD(int32 CurrentAmmo, int32 MagazineSize) override;
+	virtual void OnWeaponAmmoChanged(AShooterWeapon* InWeapon) override;
 
 	/** Calculates and returns the aim location for the weapon */
 	virtual FVector GetWeaponTargetLocation() override;
 
 	/** Gives a weapon of this class to the owner */
-	virtual void AddWeaponClass(const TSubclassOf<AShooterWeapon>& WeaponClass) override;
+	virtual bool AddWeaponClass(const TSubclassOf<AShooterWeapon>& WeaponClass) override;
 
 	/** Activates the passed weapon */
 	virtual void OnWeaponActivated(AShooterWeapon* Weapon) override;
@@ -141,8 +141,12 @@ public:
 
 protected:
 
-	/** Called when HP is depleted and the character should die */
-	void Die();
+	UFUNCTION()
+	void HandleHealthChanged(float PreviousHealth, float CurrentHealth);
+
+	/** 各端应用布娃娃，服务器停止射击并通知 AI 和生成器。 */
+	UFUNCTION()
+	void HandleDeath();
 
 	/** Called after death to destroy the actor */
 	void DeferredDestruction();

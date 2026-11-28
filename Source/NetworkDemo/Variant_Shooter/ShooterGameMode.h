@@ -7,11 +7,11 @@
 #include "ShooterGameMode.generated.h"
 
 class UShooterUI;
+enum class EShooterCombatRole : uint8;
 
 /**
  *  Simple GameMode for a first person shooter game
- *  Manages game UI
- *  Keeps track of team scores
+ *  Restarts players and preserves the standalone variant's scoreboard.
  */
 UCLASS(abstract)
 class NETWORKDEMO_API AShooterGameMode : public AGameModeBase
@@ -25,33 +25,19 @@ protected:
 	TSubclassOf<UShooterUI> ShooterUIClass;
 
 	/** Pointer to the UI widget */
+	UPROPERTY(Transient)
 	TObjectPtr<UShooterUI> ShooterUI;
 
-	/** Map of scores by team ID */
-	TMap<uint8, int32> TeamScores;
+	/** 原单机 UI 的两个计分栏。 */
+	int32 StandaloneScores[2] = {};
 
-protected:
-
-	/** Determines how many local players should be spawned on game start */
-	UPROPERTY(EditDefaultsOnly, Category="Local Multiplayer", meta = (ClampMin = 1, ClampMax = 4))
-	int32 NumberOfLocalPlayers = 1;
-
-	/** Used to assign players to different PlayerStarts in the level */
-	int32 CurrentPlayerStartAssignment = 0;
-
-protected:
-
-	/** Gameplay initialization */
 	virtual void BeginPlay() override;
-
-	/** Assigns a PlayerStart to a specific player */
-	virtual AActor* ChoosePlayerStart_Implementation(AController* Player) override;
 
 public:
 
-	/** Increases the score for the given team */
-	void IncrementTeamScore(uint8 TeamByte);
+	/** Picks a fresh PlayerStart for initial spawn and respawn. */
+	virtual void RestartPlayer(AController* NewPlayer) override;
 
-	/** Returns true if enemy NPCs should be used */
-	bool ShouldSpawnEnemyNPCs() const;
+	/** Updates the original standalone scoreboard. */
+	void RecordStandaloneDeath(EShooterCombatRole DefeatedRole);
 };

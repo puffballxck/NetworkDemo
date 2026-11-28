@@ -8,11 +8,13 @@
 #include "ShooterWeaponHolder.h"
 #include "ShooterWeapon.h"
 #include "Engine/World.h"
+#include "Net/UnrealNetwork.h"
 #include "TimerManager.h"
 
 AShooterPickup::AShooterPickup()
 {
  	PrimaryActorTick.bCanEverTick = true;
+	bReplicates = true;
 
 	// create the root
 	RootComponent = CreateDefaultSubobject<USceneComponent>(TEXT("Root"));
@@ -51,13 +53,25 @@ void AShooterPickup::OnConstruction(const FTransform& Transform)
 
 void AShooterPickup::BeginPlay()
 {
-	Super::BeginPlay();
-
-	if (FWeaponTableRow* WeaponData = WeaponType.GetRow<FWeaponTableRow>(FString()))
+	if (HasAuthority())
 	{
-		// copy the weapon class
-		WeaponClass = WeaponData->WeaponToSpawn;
+		if (const FWeaponTableRow* WeaponData = WeaponType.GetRow<FWeaponTableRow>(FString()))
+		{
+			WeaponClass = WeaponData->WeaponToSpawn;
+		}
 	}
+	else
+	{
+		SetActorEnableCollision(false);
+	}
+
+	Super::BeginPlay();
+}
+
+void AShooterPickup::GetLifetimeReplicatedProps(TArray<FLifetimeProperty>& OutLifetimeProps) const
+{
+	Super::GetLifetimeReplicatedProps(OutLifetimeProps);
+	DOREPLIFETIME(AShooterPickup, bAvailable);
 }
 
 void AShooterPickup::EndPlay(const EEndPlayReason::Type EndPlayReason)
@@ -70,39 +84,49 @@ void AShooterPickup::EndPlay(const EEndPlayReason::Type EndPlayReason)
 
 void AShooterPickup::OnOverlap(UPrimitiveComponent* OverlappedComponent, AActor* OtherActor, UPrimitiveComponent* OtherComp, int32 OtherBodyIndex, bool bFromSweep, const FHitResult& SweepResult)
 {
-	// have we collided against a weapon holder?
-	if (IShooterWeaponHolder* WeaponHolder = Cast<IShooterWeaponHolder>(OtherActor))
+	if (!HasAuthority() || !bAvailable || !WeaponClass)
 	{
-		WeaponHolder->AddWeaponClass(WeaponClass);
-
-		// hide this mesh
-		SetActorHiddenInGame(true);
-
-		// disable collision
-		SetActorEnableCollision(false);
-
-		// disable ticking
-		SetActorTickEnabled(false);
-
-		// schedule the respawn
-		GetWorld()->GetTimerManager().SetTimer(RespawnTimer, this, &AShooterPickup::RespawnPickup, RespawnTime, false);
+		return;
 	}
+
+	IShooterWeaponHolder* WeaponHolder = Cast<IShooterWeaponHolder>(OtherActor);
+	if (!WeaponHolder || !WeaponHolder->AddWeaponClass(WeaponClass))
+	{
+		return;
+	}
+
+	// 成功入库后才消耗拾取物，同一帧的后续重叠将跳过。
+	bAvailable = false;
+	SetActorEnableCollision(false);
+	OnRep_Availability();
+	GetWorldTimerManager().SetTimer(RespawnTimer, this, &AShooterPickup::RespawnPickup,
+		FMath::Max(RespawnTime, UE_KINDA_SMALL_NUMBER));
 }
 
 void AShooterPickup::RespawnPickup()
 {
-	// unhide this pickup
-	SetActorHiddenInGame(false);
+	bAvailable = true;
+	OnRep_Availability();
 
-	// call the BP handler
-	BP_OnRespawn();
+	// 可拾取状态由服务器计时，蓝图时间轴只负责画面。
+	FinishRespawn();
+}
+
+void AShooterPickup::OnRep_Availability()
+{
+	Mesh->SetVisibility(bAvailable, true);
+	SetActorTickEnabled(bAvailable);
+
+	if (bAvailable && !IsNetMode(NM_DedicatedServer))
+	{
+		BP_OnRespawn();
+	}
 }
 
 void AShooterPickup::FinishRespawn()
 {
-	// enable collision
-	SetActorEnableCollision(true);
-
-	// enable tick
-	SetActorTickEnabled(true);
+	if (HasAuthority() && bAvailable)
+	{
+		SetActorEnableCollision(true);
+	}
 }
